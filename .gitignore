@@ -9,3 +9,6 @@ webremote-private/
 
 /node_modules/
 /docs/mockups/
+# Secrets: local-only, never committed (/.secrets convention)
+/.secrets/*
+!/.secrets/.gitkeep
