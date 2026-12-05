@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -215,7 +216,7 @@ func main() {
                 'preflight_all() { preflight; fixture_result=$?; probe_native awake; PREFLIGHT_NATIVE_RESULT=passed; printf "FIXTURE=isolated-native-boundary\\n" > "$USB/PREFLIGHT.txt"; return "$fixture_result"; }\n')
             (usb / 'files/remote').write_bytes(native_binary.read_bytes())
             # Provisioning is unrelated to the host LAN; never run native Wi-Fi.
-            (usb / 'files/ssh/wifi.sh').write_text('exit 0\n')
+            (usb / 'files/ssh/wifi.sh').write_text('printf "WIFI_NOT_CONNECTED\\n" > "$JBL_SSH_USB/WIFI_STATUS.txt"; exit 1\n' if fail == 'wifi' else 'exit 0\n')
             (usb / 'files/ssh/start.sh').write_text('''#!/bin/sh
 case "$1" in --managed|--managed-network-update) ;; *) exit 1;; esac
 [ "$1" != --managed-network-update ] || [ ! -e "$JBL_SSH_STORE/BOOT_DISABLED" ] || exit 1
@@ -227,7 +228,7 @@ printf 'fixture-connection\\n' > "{ssh}/connection.txt"
 exit 0
 '''))
             immutable_names = [line.split('  ', 1)[1] for line in (usb / 'SHA256SUMS').read_text().splitlines()]
-            if label == 'credentials_in_config':
+            if label in ('credentials_in_config', 'wifi_failure_then_configure_without_wifi'):
                 for name in ('files/ssh/password.hash', 'files/ssh/wifi.ssid.hex', 'files/ssh/wifi.psk.hex'):
                     (usb / name).unlink()
                     immutable_names.remove(name)
@@ -261,6 +262,11 @@ exit 0
                 remote.mkdir(); ssh.mkdir()
                 shutil.copytree(ROOT / 'models/bar91/smart-mode/JBLInstall/payload', standard)
                 fixture = ROOT / 'tests/bar91/fixtures/legacy'
+                if migration.startswith('rev5') or migration == 'smart_only_rev5':
+                    # Public v0.1.0 payload: rev5 owner, run.sh and once.sh; the rest equals rev6.
+                    names = ('OWNER.txt', 'checksums.txt') if migration == 'rev5_with_rev6_scripts' else ('OWNER.txt', 'checksums.txt', 'run.sh', 'once.sh')
+                    for name in names:
+                        (standard / name).write_bytes((fixture / ('standard-rev5-' + name)).read_bytes())
                 for name in ('start.sh', 'install.sh', 'uninstall.sh'):
                     (remote / name).write_bytes((fixture / ('remote-' + name)).read_bytes())
                 (remote / 'OWNER.txt').write_text('JBL_WEB_REMOTE_REV1\n')
@@ -298,6 +304,25 @@ exit 0
                 if migration == 'unrelated_pid':
                     unrelated_migration = subprocess.Popen(['sleep', '60'])
                     (remote / 'remote.pid').write_text(str(unrelated_migration.pid))
+            if migration in ('smart_only_rev5', 'standard_ssh'):
+                shutil.rmtree(remote)
+                if migration == 'smart_only_rev5':
+                    shutil.rmtree(ssh)
+                    hook.write_bytes(base)
+                else:
+                    hook.write_bytes(ssh_hook)
+            if migration and ssh.exists():
+                (ssh / 'settings.conf').write_text('ALLOWED_PC=10.23.4.7\nINTERFACE=wlan0\nAUTOSTART=1\n')
+                (ssh / 'password.hash').write_text('legacy-password-must-not-be-imported\n')
+            if migration and remote.exists():
+                (remote / 'old-sound-settings.json').write_text('{"legacy":"must-not-be-imported"}')
+            def legacy_snapshot():
+                result = {}
+                for path in (root / 'var').rglob('*'):
+                    name = str(path.relative_to(root / 'var'))
+                    result[name] = ('link', os.readlink(path)) if path.is_symlink() else ('directory', '') if path.is_dir() else ('file', hashlib.sha256(path.read_bytes()).hexdigest())
+                return result
+            before_legacy = legacy_snapshot() if migration else None
             network_update = False
             def launch():
                 result = subprocess.run(['/bin/sh', str(usb / ('ssh-update.sh' if network_update else 'launch.sh'))], env=env,
@@ -307,6 +332,14 @@ exit 0
             try:
                 if label.startswith('ssh_reject_'):
                     env['JBL_TOOLKIT_TRANSPORT'] = 'ssh'
+                if migration and build_usb.parse_config((usb / 'config.txt').read_bytes())['ACTION'] == 'reinstall':
+                    requested = (usb / 'config.txt').read_bytes()
+                    (usb / 'config.txt').write_bytes(requested.replace(b'action=reinstall', b'action=check'))
+                    assert launch()[1] == 'CHECK_BLOCKED_READ_CHECKS'
+                    available = migration not in ('changed_script', 'changed_hook', 'symlink', 'rev5_with_rev6_scripts') and fail != 'preflight'
+                    assert ('REINSTALL_AVAILABLE=' + str(available).lower()) in (usb / 'REINSTALL_CHECK.txt').read_text()
+                    assert legacy_snapshot() == before_legacy, 'check modified the older installation'
+                    (usb / 'config.txt').write_bytes(requested)
                 result, status = launch()
                 if label.startswith('ssh_reject_'):
                     assert result.returncode != 0 and status == 'SSH_UPDATE_REQUIRES_MANAGED_INSTALLATION', status
@@ -314,38 +347,48 @@ exit 0
                     assert hook.read_bytes() == original
                     passed(label)
                     return
-                if migration:
+                if migration and build_usb.parse_config((usb / 'config.txt').read_bytes())['ACTION'] == 'reinstall':
                     if migration == 'missing_credentials':
-                        assert result.returncode != 0 and status == 'MIGRATION_SSH_CREDENTIALS_REQUIRED_NO_CHANGES', status
-                        assert not store.exists() and not archive.exists() and remote.exists() and ssh.exists() and standard.exists()
-                        assert hook.read_bytes() == web_hook and not (remote / 'DISABLED').exists()
-                    elif migration in ('changed_script', 'changed_hook', 'symlink'):
-                        assert result.returncode != 0 and status == 'MIGRATION_IDENTITY_FAILED_NO_CHANGES', (status, (usb / 'setup.log').read_text())
-                        assert not store.exists() and not archive.exists() and remote.exists() and ssh.exists() and standard.exists()
-                        assert not (remote / 'DISABLED').exists()
-                        assert hook.read_bytes() == (web_hook + b'# external change\n' if migration == 'changed_hook' else web_hook)
+                        assert status == 'REINSTALL_SSH_CREDENTIALS_REQUIRED_NO_CHANGES', status
+                        assert legacy_snapshot() == before_legacy
+                    elif migration in ('changed_script', 'changed_hook', 'symlink', 'rev5_with_rev6_scripts'):
+                        assert status == 'REINSTALL_IDENTITY_FAILED_NO_CHANGES', status
+                        assert legacy_snapshot() == before_legacy
+                    elif fail == 'preflight':
+                        assert status == 'REINSTALL_PREFLIGHT_FAILED_NO_CHANGES', status
+                        assert legacy_snapshot() == before_legacy
                     elif migration == 'unrelated_pid':
-                        assert status == 'MIGRATION_REMOTE_STOP_FAILED_REBOOT' and unrelated_migration.poll() is None, status
-                        assert hook.read_bytes() == web_hook and remote.exists() and not store.exists()
+                        assert status == 'REINSTALL_REMOTE_STOP_FAILED_REBOOT' and unrelated_migration.poll() is None, status
+                        assert hook.read_bytes() == web_hook
                         unrelated_migration.terminate(); unrelated_migration.wait(timeout=10)
                     else:
-                        assert result.returncode == 0 and status == 'INSTALLED_PENDING_REBOOT_TEST', (status, (usb / 'setup.log').read_text())
-                        assert (archive / 'RETIRED').exists() and not standard.exists()
+                        assert (archive / 'RETIRED').exists() and not standard.exists(), status
                         if migration == 'live_remote':
                             assert legacy_process.wait(timeout=10) == 0
-                        assert (archive / 'hook.legacy').read_bytes() == web_hook
-                        assert (archive / 'JBLRemote/start.sh').read_bytes() == (fixture / 'remote-start.sh').read_bytes()
-                        assert (ssh / 'host_ed25519').read_bytes() == b'fixture-private-host-key\n'
-                        assert (ssh / 'host_ed25519.pub').read_bytes() == b'fixture-existing-public-host-key\n'
-                        assert hook.read_bytes() == (store / 'hook.managed').read_bytes() and (store / 'hook.absent').exists()
-                        assert b'JBLStandard' not in hook.read_bytes()
-                        # Explicit migration reinsertion is passive after installation.
-                        pid = (remote / 'remote.pid').read_bytes()
-                        assert launch()[1] == 'ALREADY_INSTALLED_LOGS_EXPORTED'
-                        assert (remote / 'remote.pid').read_bytes() == pid
+                        if fail == 'ssh':
+                            assert result.returncode != 0 and status == 'SSH_INSTALL_FAILED' and (store / 'DISABLED').exists(), status
+                        else:
+                            assert result.returncode == 0 and status == 'INSTALLED_PENDING_REBOOT_TEST', (status, (usb / 'setup.log').read_text())
+                            assert (store / 'config.txt').read_bytes() == (usb / 'config.txt').read_bytes(), 'imported old configuration'
+                            assert (ssh / 'host_ed25519.pub').read_bytes() == b'fixture-public-host-key\n', 'imported old admin identity'
+                            assert not (remote / 'old-sound-settings.json').exists()
+                            assert b'legacy-password-must-not-be-imported' not in (store / 'ssh-input/password.hash').read_bytes()
+                            assert launch()[1] == 'ALREADY_INSTALLED_LOGS_EXPORTED'
                         (usb / 'RECOVER').touch()
                         assert launch()[1] == 'RECOVERED_REBOOT_REQUIRED'
                         assert not hook.exists() and (archive / 'RETIRED').exists()
+                    passed(label)
+                    return
+                if migration:
+                    assert result.returncode != 0 and status == 'LEGACY_INSTALLATION_REQUIRES_FRESH_SETUP', (status, (usb / 'setup.log').read_text())
+                    assert legacy_snapshot() == before_legacy, 'deprecated upgrade changed legacy files or hooks'
+                    assert not store.exists()
+                    if migration == 'live_remote':
+                        assert legacy_process.poll() is None, 'stopped a legacy process'
+                        legacy_process.terminate(); legacy_process.wait(timeout=10)
+                    if migration == 'unrelated_pid':
+                        assert unrelated_migration.poll() is None, 'stopped an unrelated process'
+                        unrelated_migration.terminate(); unrelated_migration.wait(timeout=10)
                     passed(label)
                     return
                 if build_usb.parse_config((usb / 'config.txt').read_bytes())['ACTION'] == 'check':
@@ -363,6 +406,7 @@ exit 0
                     'integrity': 'PACKAGE_INTEGRITY_FAILED',
                     'preflight': 'PREFLIGHT_FAILED_CHECK_FIRMWARE_STORAGE_AND_NATIVE_SSH',
                     'ssh': 'SSH_INSTALL_FAILED',
+                    'wifi': 'WIFI_SETUP_INCOMPLETE',
                     'publish': 'STORE_PUBLISH_FAILED',
                     'publish_race': 'STORE_PUBLISH_FAILED',
                 }.get(fail)
@@ -378,6 +422,17 @@ exit 0
                         assert not list(store.parent.glob('JBLToolkit.stage.*'))
                     elif fail == 'ssh':
                         assert (store / 'DISABLED').exists()
+                    elif fail == 'wifi':
+                        # The status file lives on the bar; the USB log must name the reason.
+                        assert (store / 'DISABLED').exists()
+                        log = (usb / 'setup.log').read_text()
+                        assert 'WIFI_REASON=WIFI_NOT_CONNECTED WIFI_EXIT=1' in log, log
+                        assert (usb / 'WIFI_STATUS.txt').read_text() == 'WIFI_NOT_CONNECTED\n'
+                        if label == 'wifi_failure_then_configure_without_wifi':
+                            (usb / 'config.txt').write_bytes(changed(action='configure', ssh='false'))
+                            result, status = launch()
+                            assert result.returncode == 0 and status == 'INSTALLED_PENDING_REBOOT_TEST', (status, (usb / 'setup.log').read_text())
+                            assert not (store / 'ssh-input/wifi.ssid.hex').exists() and not (store / 'ssh-input/wifi.psk.hex').exists()
                     else:
                         assert not store.exists()
                     passed(label)
@@ -427,6 +482,16 @@ exit 0
                         (store / 'ssh-input/password.hash').write_text('invalid-hash')
                     if update_label == 'usb_update_runtime_corrupt':
                         with (remote / 'start.sh').open('a') as stream: stream.write('\n# corrupt\n')
+                    if update_label in ('usb_update_interrupted', 'usb_update_interrupted_foreign'):
+                        # An earlier update copied files from this package, then
+                        # failed and was recovered to DISABLED (issue #71).
+                        # Replace by rename like atomic_copy: the old remote is still running.
+                        for source, target in ((usb / 'boot.sh', store / 'boot.sh'), (usb / 'files/remote', remote / 'remote')):
+                            shutil.copy2(source, target.with_name(target.name + '.fixture'))
+                            os.replace(target.with_name(target.name + '.fixture'), target)
+                        (store / 'DISABLED').touch()
+                        if update_label == 'usb_update_interrupted_foreign':
+                            with (store / 'parse-config.awk').open('a') as stream: stream.write('\n# hand edit\n')
                     if update_label == 'usb_update_hook_changed':
                         hook.write_bytes(managed + b'# foreign hook\n')
                     if update_label == 'usb_update_start_failure':
@@ -448,6 +513,7 @@ exit 0
                     expected_failures = {
                         'usb_update_bad_credentials':'UPDATE_SSH_CREDENTIALS_INVALID_NO_CHANGES',
                         'usb_update_runtime_corrupt':'UPDATE_RUNTIME_INTEGRITY_FAILED_NO_CHANGES',
+                        'usb_update_interrupted_foreign':'UPDATE_RUNTIME_INTEGRITY_FAILED_NO_CHANGES',
                         'usb_update_hook_changed':'STARTUP_HOOK_CHANGED_PRESERVED',
                         'usb_update_preflight_failure':'PREFLIGHT_FAILED_CHECK_FIRMWARE_STORAGE_AND_NATIVE_SSH',
                         'usb_update_bad_usb':'PACKAGE_INTEGRITY_FAILED',
@@ -458,6 +524,9 @@ exit 0
                         assert result.returncode != 0 and status == expected_failures[update_label], (status,(usb / 'setup.log').read_text())
                         if update_label == 'usb_update_start_failure':
                             assert (store / 'DISABLED').exists() and hook.read_bytes() == original
+                        elif update_label == 'usb_update_interrupted_foreign':
+                            assert (store / 'DISABLED').exists()
+                            assert (store / 'package.manifest').read_bytes() != (usb / 'SHA256SUMS').read_bytes()
                         else:
                             assert (remote / 'remote.pid').read_bytes() == old_pid
                             assert not (store / 'DISABLED').exists()
@@ -530,6 +599,34 @@ exit 0
                     assert (remote / 'remote.pid').read_bytes() == pid_before
                     (usb / 'RECOVER').touch()
                     assert launch()[1] == 'RECOVERED_REBOOT_REQUIRED'
+                elif label in ('different_package_update_then_configure', 'different_package_recover_then_update'):
+                    # The original USB and recovery ZIP are gone; only a newer package exists.
+                    (usb / 'VERSION.txt').write_text('different package\n')
+                    manifest()
+                    for refused in ('install', 'configure'):
+                        (usb / 'config.txt').write_bytes(changed(action=refused, ssh='false', web_remote='false', auto_standard='false'))
+                        result, status = launch()
+                        assert result.returncode != 0 and status == 'PACKAGE_VERSION_CONFLICT_USE_ORIGINAL_USB'
+                    if label == 'different_package_recover_then_update':
+                        # Recovery needs no package match; it only disables the toolkit.
+                        (usb / 'RECOVER').touch()
+                        result, status = launch()
+                        assert result.returncode == 0 and status == 'RECOVERED_REBOOT_REQUIRED', (status, (usb / 'setup.log').read_text())
+                        assert hook.read_bytes() == original and (store / 'DISABLED').exists()
+                        (usb / 'RECOVER').unlink()
+                    # Update adopts the new package and keeps the stored settings.
+                    (usb / 'config.txt').write_bytes(changed(action='update', ssh='false', web_remote='false', auto_standard='false'))
+                    result, status = launch()
+                    assert result.returncode == 0 and status == 'INSTALLED_PENDING_REBOOT_TEST', (status, (usb / 'setup.log').read_text())
+                    assert (store / 'package.manifest').read_bytes() == (usb / 'SHA256SUMS').read_bytes()
+                    assert not (store / 'DISABLED').exists() and hook.read_bytes() == managed
+                    # The new package now matches, so settings can change again.
+                    (usb / 'config.txt').write_bytes(changed(action='configure', ssh='false'))
+                    result, status = launch()
+                    assert result.returncode == 0 and status == 'INSTALLED_PENDING_REBOOT_TEST', (status, (usb / 'setup.log').read_text())
+                    (usb / 'RECOVER').touch()
+                    assert launch()[1] == 'RECOVERED_REBOOT_REQUIRED'
+                    assert hook.read_bytes() == original
                 elif label.startswith('changed_hook_'):
                     hook.write_bytes(managed + b'\r\n# external change\r\n')
                     (usb / 'RECOVER').touch()
@@ -576,11 +673,15 @@ exit 0
                     except ProcessLookupError:
                         pass
 
-    for migration in ('complete', 'resume', 'live_remote', 'changed_script', 'changed_hook', 'symlink', 'unrelated_pid', 'missing_credentials'):
-        scenario('legacy_migration_' + migration, config=changed(action='migrate'), migration=migration)
-    scenario('automatic_legacy_update', config=changed(action='update'), migration='complete')
+    for migration in ('complete', 'resume', 'live_remote', 'changed_script', 'changed_hook', 'symlink', 'unrelated_pid', 'missing_credentials', 'rev5', 'rev5_with_rev6_scripts'):
+        scenario('deprecated_legacy_migration_preserved_' + migration, config=changed(action='migrate'), migration=migration)
+    scenario('legacy_update_requires_fresh_setup', config=changed(action='update'), migration='complete')
+    for legacy_case in ('complete', 'smart_only_rev5', 'standard_ssh', 'rev5', 'resume', 'live_remote', 'changed_script', 'changed_hook', 'symlink', 'unrelated_pid', 'missing_credentials', 'rev5_with_rev6_scripts'):
+        scenario('fresh_reinstall_' + legacy_case, config=changed(action='reinstall'), migration=legacy_case)
+    scenario('fresh_reinstall_preflight_failure', config=changed(action='reinstall'), migration='complete', fail='preflight')
+    scenario('fresh_reinstall_install_failure_recovery', config=changed(action='reinstall'), migration='complete', fail='ssh')
     scenario('automatic_clean_update', config=changed(action='update',ssh='false'))
-    for update in ('complete','runtime_corrupt','hook_changed','bad_usb','bad_credentials','preflight_failure','start_failure'):
+    for update in ('complete','runtime_corrupt','interrupted','interrupted_foreign','hook_changed','bad_usb','bad_credentials','preflight_failure','start_failure'):
         scenario('usb_update_' + update, config=changed(ssh='true'))
     for update in ('complete','runtime_corrupt','hook_changed','bad_usb','bad_credentials','preflight_failure','start_failure','listener_missing'):
         scenario('ssh_update_' + update, config=changed(ssh='true'))
@@ -594,17 +695,22 @@ exit 0
     scenario('install_recover_originally_absent_hook', hook_present=False)
     scenario('automation_without_web_or_ssh', config=changed(ssh='false', web_remote='false'))
     scenario('all_features_ssh_uses_managed_install', config=CONFIG)
-    scenario('credentials_in_config', config=CONFIG + ('ssh_password_hash=' + build_ssh.password_hash('fixture-config-password', 'fixturesalt') + '\nwifi_ssid_hex=66697874757265\nwifi_psk_hex=' + 'a'*64 + '\n').encode())
+    credentials = CONFIG + ('ssh_password_hash=' + build_ssh.password_hash('fixture-config-password', 'fixturesalt') + '\nwifi_ssid_hex=66697874757265\nwifi_psk_hex=' + 'a'*64 + '\n').encode()
+    scenario('credentials_in_config', config=credentials)
     scenario('ssh_only', config=changed(web_remote='false', auto_standard='false'))
     scenario('web_only', config=changed(ssh='false', auto_standard='false'))
     scenario('all_features_initially_disabled', config=changed(ssh='false', web_remote='false', auto_standard='false'))
     scenario('different_package_refused_without_service_changes')
+    scenario('different_package_update_then_configure')
+    scenario('different_package_recover_then_update')
     scenario('changed_hook_recovery_preserves_external_bytes')
     scenario('changed_hook_originally_absent_preserves_external_bytes', hook_present=False)
     scenario('emergency_recovery_ignores_broken_config_and_payload')
     scenario('integrity_failure_before_mutation', fail='integrity')
     scenario('preflight_failure_before_mutation', fail='preflight')
     scenario('ssh_failure_disables_partial_install', fail='ssh', config=CONFIG)
+    scenario('wifi_failure_reports_reason_on_usb', fail='wifi', config=CONFIG)
+    scenario('wifi_failure_then_configure_without_wifi', fail='wifi', config=credentials)
     scenario('standalone_install_preserved', existing='ssh')
     scenario('unsafe_hook_preserved', existing='hook_symlink')
     scenario('atomic_manager_publish_failure_preserves_original_hook', fail='publish')
@@ -865,6 +971,152 @@ for mode in ('valid', 'permissions', 'symlink', 'bad_name', 'not_owned'):
         assert result.returncode != 99, (mode, result.stderr)
         assert (result.returncode == 0) == (mode == 'valid'), (mode, result.stderr)
         passed('network_staging_' + mode)
+
+# A standalone sshd from a removed or moved-aside installation keeps port 2222
+# until the bar restarts. Only the sshd recorded by the SSH store (legacy
+# migration source or the toolkit's own listener) may hold the port.
+LISTEN_2222 = '   0: 00000000:08AE 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0000000000000000 100 0 0 10 0\n'
+LISTEN_22 = '   1: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2 1 0000000000000000 100 0 0 10 0\n'
+CONNECTED_2222 = '   2: 0D01A8C0:08AE 0501A8C0:D431 01 00000000:00000000 00:00000000 00000000     0        0 3 1 0000000000000000 20 4 30 10 -1\n'
+PEER_2222 = '   3: 0D01A8C0:D431 0501A8C0:08AE 01 00000000:00000000 00:00000000 00000000     0        0 4 1 0000000000000000 20 4 30 10 -1\n'
+LISTEN6_2222 = '   0: 00000000000000000000000000000000:08AE 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 5 1 0000000000000000 100 0 0 10 0\n'
+TCP_HEADER = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'
+port_cases = {
+    'free': ([LISTEN_22], [], 'true', 'unowned', None),
+    'listener_unowned': ([LISTEN_22, LISTEN_2222], [], 'true', 'unowned', 'SSH_PORT_2222_IN_USE_RESTART_BAR_FIRST'),
+    'listener_unowned_ipv6': ([LISTEN_22], [LISTEN6_2222], 'true', 'unowned', 'SSH_PORT_2222_IN_USE_RESTART_BAR_FIRST'),
+    'listener_owned_by_store': ([LISTEN_2222], [LISTEN6_2222], 'true', 'owned', None),
+    'connected_session_only': ([CONNECTED_2222], [], 'true', 'unowned', None),
+    'outgoing_peer_port_only': ([PEER_2222], [], 'true', 'unowned', None),
+    'state_unreadable': (None, None, 'true', 'unowned', 'SSH_PORT_STATE_UNREADABLE'),
+    'ssh_not_selected': ([LISTEN_2222], [], 'false', 'unowned', None),
+}
+for label, (tcp, tcp6, ssh, owner, reason) in port_cases.items():
+    with tempfile.TemporaryDirectory(prefix='jbl-ssh-port-') as temp:
+        folder = Path(temp); net = folder / 'net'; net.mkdir()
+        if tcp is not None:
+            (net / 'tcp').write_text(TCP_HEADER + ''.join(tcp))
+            (net / 'tcp6').write_text(TCP_HEADER + ''.join(tcp6))
+        (folder / 'files/ssh').mkdir(parents=True)
+        (folder / 'files/ssh/common.sh').write_text('verify_tools() { return 0; }\n')
+        script = folder / 'preflight.sh'
+        script.write_text((ROOT / 'models/bar91/usb/preflight.sh').read_text().replace('/proc/net/', str(net) + '/'))
+        command = ('. "$1"; regular() { [ -f "$1" ] && [ ! -L "$1" ]; }; '
+                   'process_owned() { [ "$1" = "$SSH_STORE/sshd.pid" ] && [ "$3" = ssh ] && [ "$OWNER_CASE" = owned ]; }; '
+                   'process_pid=manager_sentinel; preflight_ssh; result=$?; '
+                   '[ "$process_pid" = manager_sentinel ] || { echo "probe overwrote process_pid" >&2; exit 99; }; '
+                   'printf "%s\\n" "$PREFLIGHT_REASON"; exit "$result"')
+        env = dict(os.environ, BB=BB, USB=str(folder), SSH=ssh, SSH_PASSWORD_HASH='fixture-hash',
+                   SSH_STORE=str(folder / 'ssh-store'), OWNER_CASE=owner)
+        result = subprocess.run(['/bin/sh', '-c', command, 'fixture', str(script)], env=env, capture_output=True, timeout=10)
+        assert result.returncode != 99, (label, result.stderr)
+        assert (result.returncode == 0) == (reason is None), (label, result.stdout, result.stderr)
+        if reason is not None:
+            assert result.stdout.decode().strip() == reason, (label, result.stdout)
+        passed('ssh_port_preflight_' + label)
+
+# Boot dispatcher order: a web remote that fails at boot must not keep SSH,
+# the network repair path, from starting; its failure is still reported.
+boot_stub = '''BB=$JBL_FIXTURE/bb
+USB=$JBL_FIXTURE/usb
+LOCK=$JBL_FIXTURE/lock
+REMOTE_STORE=$JBL_FIXTURE/remote
+SSH_STORE=$JBL_FIXTURE/ssh
+release_sockets() { :; }
+owned() { :; }
+regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
+marker() { : > "$1"; }
+boot_id() { echo fixture-boot; }
+runtime_integrity() { :; }
+remote_ready() { [ -f "$JBL_FIXTURE/remote-ready" ]; }
+process_owned() { [ "$1" = "$SSH_STORE/sshd.pid" ] && [ -f "$JBL_FIXTURE/ssh-started" ]; }
+'''
+for label, remote_start, ssh_boot, status, ssh_started in (
+    ('remote_start_failed', 'exit 1', 'ok', 'BOOT_REMOTE_START_FAILED', True),
+    ('remote_not_ready', 'exit 0', 'ok', 'BOOT_REMOTE_NOT_READY', True),
+    ('remote_and_ssh_failed', 'exit 1', 'fail', 'BOOT_SSH_START_FAILED', False),
+    ('both_ready', ': > "$JBL_FIXTURE/remote-ready"', 'ok', 'BOOT_SERVICES_READY', True),
+):
+    with tempfile.TemporaryDirectory(prefix='jbl-boot-order-') as temp:
+        folder = Path(temp)
+        store = folder / 'store'
+        for name in ('store', 'remote', 'ssh', 'usb'):
+            (folder / name).mkdir()
+        # Real BusyBox, except that the bounded readiness wait does not sleep.
+        (folder / 'bb').write_text('#!/bin/sh\n[ "$1" = sleep ] && exit 0\nexec ' + BB + ' "$@"\n')
+        (folder / 'bb').chmod(0o700)
+        (store / 'boot.sh').write_text((ROOT / 'models/bar91/usb/boot.sh').read_text())
+        (store / 'common.sh').write_text(boot_stub)
+        (store / 'parse-config.awk').write_text('BEGIN { print "WEB_REMOTE=true"; print "AUTO_STANDARD=false"; print "SSH=true" }\n')
+        (store / 'config.txt').write_text('')
+        (folder / 'remote/start.sh').write_text(remote_start + '\n')
+        (folder / 'ssh/boot.sh').write_text(': > "$JBL_FIXTURE/ssh-started"\n' if ssh_boot == 'ok' else 'exit 1\n')
+        env = dict(os.environ, JBL_TOOLKIT_STORE=str(store), JBL_FIXTURE=str(folder))
+        subprocess.run([BB, 'sh', str(store / 'boot.sh')], env=env, timeout=20)
+        assert (store / 'BOOT_STATUS.txt').read_text().strip() == status, (label, (store / 'BOOT_STATUS.txt').read_text())
+        assert (folder / 'ssh-started').exists() == ssh_started, label
+        if status.startswith('BOOT_REMOTE_') or label == 'remote_and_ssh_failed':
+            assert ('BOOT_REMOTE_START_FAILED' if remote_start == 'exit 1' else 'BOOT_REMOTE_NOT_READY') in (store / 'boot.log').read_text(), label
+        assert not (folder / 'lock').exists(), label
+        passed('boot_order_' + label)
+
+# Web remote start: remote.pid survives reboots, so a stale record (foreign
+# live PID, dead PID, empty or damaged file) is replaced, never signalled;
+# only a live remote with the exact command line counts as running.
+for label in ('missing', 'empty', 'damaged', 'dead', 'foreign_live', 'running_remote'):
+    with tempfile.TemporaryDirectory(prefix='jbl-remote-start-') as temp:
+        folder = Path(temp)
+        store = folder / 'remote'
+        store.mkdir()
+        source = (ROOT / 'models/bar91/remote/start.sh').read_text()
+        for old, new in (('BB=/bin/busybox', 'BB=' + BB), ('/var/JBLRemote', str(store)),
+                         ('/tmp/jbl-web-start-lock', str(folder / 'lock'))):
+            assert old in source, old
+            source = source.replace(old, new)
+        (store / 'start.sh').write_text(source)
+        (store / 'OWNER.txt').write_text('JBL_WEB_REMOTE_REV1\n')
+        (store / 'config.json').write_text('{}\n')
+        (store / 'remote').write_text('#!/bin/sh\nprintf "started\\n" >> "$(dirname "$0")/started"\nexec sleep 30\n')
+        (store / 'remote').chmod(0o700)
+        other = None
+        if label == 'empty':
+            (store / 'remote.pid').write_text('')
+        elif label == 'damaged':
+            (store / 'remote.pid').write_bytes(b'\x00\x00')
+        elif label == 'dead':
+            finished = subprocess.Popen(['true'])
+            finished.wait()
+            (store / 'remote.pid').write_text(str(finished.pid) + '\n')
+        elif label == 'foreign_live':
+            other = subprocess.Popen(['sleep', '30'])
+            (store / 'remote.pid').write_text(str(other.pid) + '\n')
+        elif label == 'running_remote':
+            argv0 = str(store) + '/remote -config ' + str(store) + '/config.json -ready-file x'
+            other = subprocess.Popen([argv0, '30'], executable=shutil.which('sleep'))
+            (store / 'remote.pid').write_text(str(other.pid) + '\n')
+        before = (store / 'remote.pid').read_bytes() if (store / 'remote.pid').exists() else None
+        try:
+            result = subprocess.run([BB, 'sh', str(store / 'start.sh')], timeout=10)
+            assert result.returncode == 0, label
+            if label == 'running_remote':
+                assert not (store / 'started').exists() and (store / 'remote.pid').read_bytes() == before
+            else:
+                for _ in range(50):
+                    if (store / 'started').exists():
+                        break
+                    time.sleep(0.1)
+                assert (store / 'started').read_text() == 'started\n', label
+                started = int((store / 'remote.pid').read_text())
+                assert (store / 'remote.pid').read_bytes() != before
+                os.kill(started, signal.SIGTERM)
+            if other is not None:
+                assert other.poll() is None, label + ': an unrelated process was signalled'
+            assert not (folder / 'lock').exists(), label
+        finally:
+            if other is not None:
+                other.kill()
+                other.wait()
+        passed('remote_start_pid_' + label)
 
 for script in (ROOT / 'models/bar91/usb').glob('*.sh'):
     subprocess.run([BB, 'sh', '-n', str(script)], check=True)

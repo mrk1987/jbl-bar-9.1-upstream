@@ -7,10 +7,11 @@ const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = new URL('../', import.meta.url);
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const systemFixture = () => ({sample:1,cpu_percent:18.2,cpu_cores:2,load_average:[0.21,0.14,0.09],memory:{total_bytes:268435456,available_bytes:146800640,used_bytes:121634816},storage:{total_bytes:134217728,available_bytes:100663296,used_bytes:33554432},network:{receive_bytes_per_second:16384,transmit_bytes_per_second:1536},uptime_seconds:90300,processes:64,temperature_c:46.5});
+let eqBeforeSave = null;
 const eqFixture = () => ({available:true,enabled:false,gains_db:[0,0,0,0,0],frequencies_hz:[125,500,2000,4000,8000],status:'original'});
 const initial = () => ({eq:eqFixture(),system:systemFixture(),available:true, power:'On', mode:'Standard', volume:12, muted:false, input:'TV / ARC', source:6, source_state:0, hostname:'jbl.local', csrf:'fixture', uptime:90300, watcher:'STANDARD_THIS_WAKE', sound:{bass:0,center:0,atmos:1,rear:2,rear_docked:true,rear_battery_left:80,rear_battery_right:90,night:false,av_sync_ms:20}, wifi:{available:true,connected:true,ssid:'Example Wi-Fi',ip:'192.168.50.1',signal_dbm:-48,frequency_mhz:5180}, bluetooth:{selected:false,connectable:false,discoverable:false,connected:false,media_ready:true,audio:'Disconnected',name:'My speaker'}});
 let screenshotFeatures = null;
-let state = initial(), calls = [], lastPayload = null, delay = 300, failure = '', offline = false, getDelay = 0, advertisedControls = null;
+let rebootCalls = 0, timerIds = 0, state = initial(), calls = [], lastPayload = null, delay = 300, failure = '', offline = false, getDelay = 0, advertisedControls = null;
 const streams=new Set(); let stateGets=0, streamGets=0, revision=0, lastSnapshot='';
 function snapshot() {
  state.media_controls=[];
@@ -54,10 +55,13 @@ const server = createServer(async (req, res) => {
       await pause(delay);
       if (failure) { res.writeHead(409, {'Content-Type':'application/json'}); res.end(JSON.stringify({error:failure,state})); return; }
       if (action === 'eq_apply' && state.eq?.available===false && typeof state.eq.kept==='boolean' && payload.gains_db.some(value=>value!==0)) {
-        // A remote that keeps the EQ saves one it cannot apply now.
-        state.eq={...state.eq,enabled:false,kept:true,gains_db:[...payload.gains_db],status:'waiting',error:'Your EQ is re-applied automatically when Standard audio plays.'};
+        // A remote that keeps the EQ saves one it cannot apply now; until it
+        // is applied, cancel goes back to the state before the first save.
+        eqBeforeSave ??= {...state.eq};
+        state.eq={...state.eq,enabled:false,kept:true,gains_db:[...payload.gains_db],status:'waiting',error:'Your EQ is re-applied automatically when Standard audio plays.',pending:true};
       } else if (action === 'eq_apply') {state.eq={...state.eq,enabled:payload.gains_db.some(value=>value!==0),gains_db:[...payload.gains_db],status:payload.gains_db.some(value=>value!==0)?'active':'ready'};}
       if (action === 'eq_reset') state.eq={...eqFixture()};
+      if (action === 'eq_cancel' && eqBeforeSave) { state.eq=eqBeforeSave; eqBeforeSave=null; }
       if (action === 'night_toggle') state.sound.night=!state.sound.night;
       // A2DP can remain Streaming while the app handles AVRCP Play/Pause.
       // Only a real receiver media session has an independently reported player state.
@@ -73,6 +77,13 @@ const server = createServer(async (req, res) => {
       if (action === 'smart') state.mode='Smart';
       if (action === 'standard') state.mode='Standard';
       if (action === 'av_sync_set') state.sound.av_sync_ms=payload.value;
+      if (action === 'bar91.timer.start') { const timers=state.extensions['bar91.timer'].timers; timerIds++; timers.push({id:'t'+timerIds,text:payload.parameters.text??'',countdown:payload.parameters.countdown,sound:payload.parameters.sound??'off',remaining_ms:payload.parameters.duration_s*1000,duration_ms:payload.parameters.duration_s*1000,ringing:false}); }
+      if (action === 'bar91.timer.extend') { const t=state.extensions['bar91.timer'].timers.find(t=>t.id===payload.parameters.id); t.remaining_ms+=payload.parameters.add_s*1000; t.duration_ms+=payload.parameters.add_s*1000; }
+      if (action === 'bar91.display-message.show') { const box=state.extensions['bar91.display-message']; const p=payload.parameters; const id=p.id??'default'; const fold=p.text.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().trim(); const held=!!p.when_on&&state.power!=='On'; const m={id,named:id!=='default',text:fold,mode:p.forever?'forever':p.duration_s?'duration':'passes',showing:!held&&box.messages.length===0,stop_on_key:!!p.stop_on_key,when_on:!!p.when_on,held}; if(p.repeat) m.passes_left=p.repeat; if(!p.forever&&!p.duration_s&&!p.repeat) m.passes_left=1; if(p.duration_s) m.remaining_ms=p.duration_s*1000; const i=box.messages.findIndex(x=>x.id===id); if(i>=0){m.showing=box.messages[i].showing;box.messages[i]=m;} else box.messages.push(m); }
+      if (action === 'bar91.display-clock.set') { const p=payload.parameters, c=state.extensions['bar91.display-clock']??{}; state.extensions['bar91.display-clock']={enabled:p.enabled??c.enabled,when:p.when??c.when??'standby',tz:p.tz??c.tz??''}; }
+      if (action === 'bar91.display-message.cancel') { const box=state.extensions['bar91.display-message']; const id=payload.parameters?.id; box.messages=id?box.messages.filter(m=>m.id!==id):[]; if(box.messages[0]) box.messages[0].showing=true; }
+      if (action === 'bar91.system.reboot') { rebootCalls++; }
+      if (action === 'bar91.timer.cancel') { const box=state.extensions['bar91.timer']; box.timers=box.timers.filter(t=>t.id!==payload.parameters.id); }
       if (action === 'calibrate') state.setup={...state.setup,calibration:'Step 1 starting'};
       if (action === 'sub_pair') state.setup={...state.setup,sub_pairing:true};
       if (action === 'atmos_next') state.sound.atmos=(state.sound.atmos+1)%3;
@@ -154,6 +165,20 @@ try {
   state.automation={enabled:true,engine:'go',status:'AUTOMATION_FAILED',error:'Automatic retry stopped'};
   await page.waitForFunction(()=>document.querySelector('#device-automation').textContent==='Automatic retry stopped');
   check(true,'automation failure shows its reason instead of claiming Standard selected');
+  check(await page.locator('#ready-row').evaluate(el=>el.hidden),'no settled row on a remote without readiness');
+  state.ready={ready:false,pending:['wake','eq']};
+  await page.waitForFunction(()=>document.querySelector('#device-ready').textContent==='Not yet: mode check after wake, Front EQ');
+  check(await page.locator('#ready-row').evaluate(el=>!el.hidden),'what the bar still does after wake is listed');
+  state.ready={ready:true,after_play:['eq'],since_ms:1};
+  await page.waitForFunction(()=>document.querySelector('#device-ready').textContent==='Yes · once audio plays: Front EQ');
+  check(true,'a settled bar says what still happens once audio plays');
+  state.ready={ready:false,pending:['power']};
+  await page.waitForFunction(()=>document.querySelector('#device-ready').textContent==='No: in standby');
+  check(true,'standby is not settled');
+  delete state.ready;
+  state.automation={enabled:true,engine:'go',status:'ANNOUNCE_WAKE'};
+  await page.waitForFunction(()=>document.querySelector('#device-automation').textContent==='Woken by an announcement: mode left as it is');
+  check(true,'a wake by an announcement says the mode is left as it is');
   state.automation={enabled:true,engine:'go',status:'SMART_KEPT_THIS_WAKE',remembered_mode:'Smart'};
   await page.waitForFunction(()=>document.querySelector('#device-automation').textContent==='Smart Mode kept after wake · next wake: Smart');
   check(true,'remembered Smart Mode is kept and named in device details');
@@ -223,6 +248,7 @@ try {
   check(await page.locator('#eq-apply').isEnabled() && (await page.locator('#eq-apply').textContent())==='Turn off EQ' && (await page.locator('#eq-state').textContent())==='Select Turn off EQ to restore the original sound.','choosing Original over an applied EQ offers Turn off EQ instead of a separate Reset');
   await page.locator('#eq-apply').click();await page.waitForFunction(()=>document.querySelector('#message-text').textContent==='Original tuning restored.');
   check(lastPayload.action==='eq_apply' && JSON.stringify(lastPayload.gains_db)==='[0,0,0,0,0]' && await page.locator('#eq-badge').getAttribute('data-state')==='off','Turn off EQ sends Original once and the badge says Off');
+  check(await page.locator('#section-nav [data-badge=eq]').isHidden() && await page.locator('#section-nav a[href="#eq-panel"]').getAttribute('aria-label')===null,'the menu drops the EQ mark once it is off');
   await page.locator('#eq-slider-1').evaluate(input=>{input.value='-6';input.dispatchEvent(new Event('input',{bubbles:true}));});
   await page.locator('#eq-apply').click();await page.waitForFunction(()=>document.querySelector('#message-text').textContent==='Front EQ applied.');
   await page.locator('#eq-slider-1').evaluate(input=>{input.value='0';input.dispatchEvent(new Event('input',{bubbles:true}));});
@@ -232,6 +258,12 @@ try {
   failure='EQ application refused';await page.locator('#eq-apply').click();await page.waitForFunction(()=>document.querySelector('#message').dataset.kind==='error');
   check(!state.eq.enabled && await page.locator('#eq-slider-2').inputValue()==='-1' && await page.locator('#eq-apply').isEnabled(),'refused EQ preserves the unapplied draft without claiming success');
   failure='';state.eq={...eqFixture(),enabled:true,gains_db:[-2,0,0,0,0],status:'active'};await page.waitForFunction(()=>document.querySelector('#eq-slider-0').value==='-2');
+  check(await page.locator('#section-nav [data-badge=eq]').isVisible() && (await page.locator('#section-nav [data-badge=eq]').textContent())==='On' && await page.locator('#section-nav a[href="#eq-panel"]').getAttribute('aria-label')==='Front EQ, on','the menu marks an applied EQ On');
+  state.eq={...state.eq,status:'waiting'};
+  await page.waitForFunction(()=>document.querySelector('#eq-badge').dataset.state==='waiting');
+  check((await page.locator('#section-nav [data-badge=eq]').textContent())==='Waiting' && await page.locator('#section-nav a[href="#eq-panel"]').getAttribute('aria-label')==='Front EQ, waiting to apply','an EQ the bar does not play yet reads Waiting in the menu, as in the panel, not On');
+  state.eq={...state.eq,status:'active'};
+  await page.waitForFunction(()=>document.querySelector('#section-nav [data-badge=eq]').textContent==='On');
   check(await page.locator('#eq-slider-2').inputValue()==='0','new committed soundbar EQ replaces an obsolete local draft');
   state.bass_offset={offset_db:-1.5,status:'waiting',error:'WAITING_FOR_FRONT_EQ'};
   await page.waitForFunction(()=>document.querySelector('#eq-state').textContent.includes('Bass offset paused'));
@@ -261,6 +293,15 @@ try {
   await page.locator('#eq-apply').click();
   await page.waitForFunction(()=>document.querySelector('#message-text').textContent==='Front EQ saved. It is applied when Standard audio plays.');
   check(lastPayload.action==='eq_apply' && JSON.stringify(lastPayload.gains_db)==='[0,0,-1,-2,-3]' && state.eq.status==='waiting' && await page.locator('#eq-preset').inputValue()==='warm' && await page.locator('#eq-panel').getAttribute('data-state')==='waiting','saving sends the curve once and shows it as waiting');
+  // While the saved curve waits, Save EQ turns into Cancel saved EQ.
+  check((await page.locator('#eq-apply').textContent())==='Cancel saved EQ' && await page.locator('#eq-apply').isEnabled() && await page.locator('#eq-apply').getAttribute('data-action')==='eq_cancel' && (await page.locator('#eq-state').textContent())==='Saved: it is applied when Standard audio plays. Select Cancel saved EQ to go back to your previous setting.','a saved EQ waiting can be cancelled from the same button');
+  await page.locator('#eq-preset').selectOption('bright');
+  check((await page.locator('#eq-apply').textContent())==='Save EQ' && await page.locator('#eq-apply').getAttribute('data-action')==='eq_apply','a new change turns the button back into Save EQ');
+  await page.locator('#eq-preset').selectOption('warm');
+  check((await page.locator('#eq-apply').textContent())==='Cancel saved EQ','back to the saved curve, the button cancels again');
+  await page.locator('#eq-apply').click();
+  await page.waitForFunction(()=>document.querySelector('#message-text').textContent==='Saved EQ cancelled.');
+  check(lastPayload.action==='eq_cancel' && lastPayload.gains_db===undefined && await page.locator('#eq-slider-3').inputValue()==='-6' && (await page.locator('#eq-apply').textContent())==='Save EQ' && await page.locator('#eq-apply').isDisabled() && await badge()==='waiting:Waiting','cancel sends no bands and shows the EQ kept before, with Save EQ again');
   state.eq={...eqFixture(),available:false,enabled:false,kept:false,status:'unavailable',error:'native EQ is not ready on this audio route'};
   await page.waitForFunction(()=>document.querySelector('#eq-state').textContent.startsWith('The EQ does not apply on this audio route.'));
   check((await page.locator('#eq-state').textContent())==='The EQ does not apply on this audio route. Choose an EQ now: it is applied when Standard audio plays.' && await page.locator('#eq-preset').isEnabled() && await page.locator('#eq-apply').isDisabled(),'with nothing kept, an unsupported route still lets the owner choose an EQ');
@@ -335,6 +376,27 @@ try {
   check(await page.locator('#local-address').isVisible(),'confirmed local hostname shown');
   check((await page.locator('#local-address').getAttribute('href'))==='http://jbl.local','local address uses advertised alias');
   check((await page.locator('#wifi-status').textContent()).includes('Strong signal'),'Wi-Fi quality label');
+  check(await page.locator('#ethernet-panel').getAttribute('hidden')!==null && (await page.locator('#traffic-heading').textContent())==='Wi-Fi traffic','no Ethernet part until the remote reports the port');
+  // Ethernet: the port is shown once reported; with a cable the bar drops
+  // Wi-Fi, and the traffic shown follows the wired link.
+  const savedWiFi=state.wifi, savedSystem=state.system;
+  state.ethernet={available:true,connected:false};
+  await page.waitForFunction(()=>!document.querySelector('#ethernet-panel').hidden);
+  check(await page.locator('#system-panel #ethernet-panel').count()===1 && (await page.locator('#ethernet-heading').textContent())==='Ethernet connection' && (await page.locator('#ethernet-name').textContent())==='No cable connected' && (await page.locator('#ethernet-status').textContent())==='Plug a network cable into the ETHERNET port to use it instead of Wi-Fi.' && (await page.locator('#ethernet-ip').textContent())==='—','an unplugged Ethernet port says how to use it');
+  state.ethernet={available:true,connected:true,ip:'192.168.50.7',speed_mbps:100,duplex:'full'};
+  state.wifi={available:true,connected:false};
+  state.system={...state.system,sample:state.system.sample+1,ethernet_network:{receive_bytes_per_second:2048,transmit_bytes_per_second:512}};
+  await page.waitForFunction(()=>document.querySelector('#ethernet-name').textContent==='Wired network');
+  check((await page.locator('#ethernet-status').textContent())==='Connected' && (await page.locator('#ethernet-ip').textContent())==='192.168.50.7' && (await page.locator('#ethernet-link').textContent())==='100 Mbit/s · full duplex','a cable shows the address, speed and duplex');
+  check((await page.locator('#wifi-status').textContent())==='Not in use while the Ethernet cable is connected','Wi-Fi says why it is off while the cable is connected');
+  check(await page.locator('#local-address').getAttribute('hidden')!==null && await page.locator('#ethernet-local-address').getAttribute('hidden')===null,'jbl.local moves to the connection in use');
+  check((await page.locator('#traffic-heading').textContent())==='Ethernet traffic' && (await page.locator('#network-receive').textContent())==='2 KiB/s' && (await page.locator('#network-transmit').textContent())==='512 B/s','traffic follows the wired link');
+  state.ethernet={available:true,connected:true,ip:'192.168.50.7',speed_mbps:1000};
+  await page.waitForFunction(()=>document.querySelector('#ethernet-link').textContent==='1 Gbit/s');
+  check(true,'gigabit links read in Gbit/s, without an unknown duplex');
+  state.wifi=savedWiFi;state.system={...savedSystem,sample:state.system.sample+1};delete state.ethernet;
+  await page.waitForFunction(()=>document.querySelector('#ethernet-panel').hidden && document.querySelector('#traffic-heading').textContent==='Wi-Fi traffic');
+  check((await page.locator('#network-receive').textContent())==='16 KiB/s' && await page.locator('#local-address').getAttribute('hidden')===null,'back on Wi-Fi, its traffic and jbl.local again');
   await page.locator('.device-details summary').click();
   check((await page.locator('#device-uptime').textContent())==='1d 1h 5m','uptime shown in readable units');
   check((await page.locator('#device-automation').textContent())==='Standard selected after wake','automation status explained');
@@ -379,7 +441,7 @@ try {
   check(calls.length===released,'hold stops generating after release');
   // A stale GET must not rewind a control response.
   getDelay=700;
-  await page.locator('#refresh').click(); await pause(50);
+  await page.locator('#refresh:visible, #refresh-footer:visible').first().click(); await pause(50);
   const before=state.volume;
   await page.keyboard.press('ArrowDown');
   await pause(900);
@@ -392,20 +454,22 @@ try {
   check(await page.locator('#eq-slider-0').isDisabled() && await page.locator('#eq-preset').isDisabled() && await page.locator('#eq-apply').isDisabled(),'offline disables EQ presets, drafts and mutations');
   check(await page.locator('#cpu-chart').getAttribute('data-samples')==='0' && await page.locator('#system-panel').getAttribute('data-state')==='offline' && await page.locator('#memory-value').textContent()==='—','offline clears graphs and readings rather than displaying false zeros');
   const atLoss=calls.length; offline=false;
-  await page.locator('#refresh').click();
+  await page.locator('#refresh:visible, #refresh-footer:visible').first().click();
   await page.waitForFunction(()=>document.querySelector('#connection').dataset.state==='online');
   await pause(600);
   check(calls.length===atLoss,'reconnect never replays controls');
-  state.power='Standby'; await page.locator('#refresh').click();
+  check(await page.locator('#power').evaluate(b=>b.classList.contains('on') && getComputedStyle(b).color==='rgb(241, 171, 133)'),'when the bar is on, the power button is lit (orange)');
+  state.power='Standby'; await page.locator('#refresh:visible, #refresh-footer:visible').first().click();
   await page.waitForFunction(()=>document.querySelector('#power').getAttribute('aria-label')==='Turn soundbar on');
   check(await plus.isDisabled() && await page.locator('#power').isEnabled(),'standby only permits power');
+  check(await page.locator('#power').evaluate(b=>!b.classList.contains('on') && getComputedStyle(b).color==='rgb(170, 180, 197)'),'in standby the power button is grey');
   check(await page.locator('#eq-slider-0').isDisabled() && (await page.locator('#eq-state').textContent()).includes('Turn on'),'standby blocks EQ and explains why');
   check((await page.locator('#summary').textContent()).includes('standby'),'standby copy');
   state.available=false;state.power='Starting';state.error='Soundbar is starting';
-  await page.locator('#refresh').click();
+  await page.locator('#refresh:visible, #refresh-footer:visible').first().click();
   await page.waitForFunction(()=>document.querySelector('#connection-label').textContent==='Starting');
   check(await page.locator('#power').isDisabled(),'starting firmware disables power');
-  state=initial(); await page.locator('#refresh').click();
+  state=initial(); await page.locator('#refresh:visible, #refresh-footer:visible').first().click();
   await page.waitForFunction(()=>document.querySelector('#power').getAttribute('aria-label')==='Put soundbar in standby');
   await page.locator('[data-action=input_bluetooth]').click();
   check((await page.locator('#message-text').textContent()).includes('Bluetooth'),'Bluetooth progress');
@@ -417,7 +481,7 @@ try {
   await page.waitForFunction(()=>document.querySelector('#bt-status').textContent==='Ready to pair');
   check(await page.locator('#bt-pair').isDisabled(),'discoverability readback confirms pairing');
   state.bluetooth.discoverable=false;state.bluetooth.connected=true;state.bluetooth.audio='Streaming';state.bluetooth.peer_name='Example phone';
-  await page.locator('#refresh').click();
+  await page.locator('#refresh:visible, #refresh-footer:visible').first().click();
   await page.waitForFunction(()=>document.querySelector('#bt-status').textContent==='Streaming audio');
   check((await page.locator('#bt-pair-label').textContent())==='Pair another device','connected device pairing action');
   check((await page.locator('#bt-help').textContent()).includes('Example phone'),'connected peer name shown separately from bar name');
@@ -511,7 +575,7 @@ try {
   await page.locator('#cancel-volume').click();
   await page.waitForFunction(()=>document.querySelector('#message').dataset.kind==='success');
   check(calls.length===1,'cancel clears unsent volume intents');
-  state=initial();await page.locator('#refresh').click();await pause(200);
+  state=initial();await page.locator('#refresh:visible, #refresh-footer:visible').first().click();await pause(200);
   delay=120;
   check(await page.locator('[data-level=bass] [aria-checked=true]').textContent()==='1','bass level 1 selected');
   await page.locator('[data-level=bass] [data-value="1"]').click();
@@ -559,11 +623,11 @@ try {
   check(calls.length===syncCalls+4,'typing the current delay sends nothing');
   await page.locator('#av-sync-input').fill('20'); await page.locator('#av-sync-input').press('Enter');
   await page.waitForFunction(()=>document.querySelector('#av-sync-value').textContent==='20 ms');
-  state.source_state=3; await page.locator('#refresh').click(); await pause(200);
+  state.source_state=3; await page.locator('#refresh:visible, #refresh-footer:visible').first().click(); await pause(200);
   check(!(await page.locator('#av-sync-up').isDisabled()),'audio sync stays available on HDMI');
-  state.source_state=2; await page.locator('#refresh').click(); await pause(200);
+  state.source_state=2; await page.locator('#refresh:visible, #refresh-footer:visible').first().click(); await pause(200);
   check(await page.locator('#av-sync-up').isDisabled() && (await page.locator('#av-sync-value').textContent()).includes('select TV or HDMI'),'audio sync is disabled on Bluetooth');
-  state.source_state=0; await page.locator('#refresh').click(); await pause(200);
+  state.source_state=0; await page.locator('#refresh:visible, #refresh-footer:visible').first().click(); await pause(200);
   check(await page.locator('#mode-select [aria-checked=true]').textContent()==='Standard','Standard is selected in the mode control');
   const modeCalls=calls.length;
   await page.locator('#mode-select [data-mode=Standard]').click(); await pause(150);
@@ -589,26 +653,31 @@ try {
   check(await page.locator('[data-action=volume_up]').isEnabled() && await page.locator('#night').isEnabled(),'controls return when the other control finishes');
   delete state.control;
   check(await page.locator('#calibrate').isHidden() && await page.locator('#audio-format-row').isHidden(),'setup controls and audio format stay hidden on older remotes');
-  state.setup={sub_pairing:false}; state.sound.audio_format='DOLBY SURROUND DD+'; await page.locator('#refresh').click(); await pause(200);
+  state.setup={sub_pairing:false}; state.sound.audio_format='DOLBY SURROUND DD+'; await page.locator('#refresh:visible, #refresh-footer:visible').first().click(); await pause(200);
   check(await page.locator('#audio-format').textContent()==='DOLBY SURROUND DD+','audio format shown in Sound');
   await page.locator('#room-setup').evaluate(el=>el.open=true);
   check(await page.locator('#calibrate').isDisabled() && (await page.locator('#calibration-value').textContent()).includes('Undock'),'calibration needs undocked rear speakers');
-  state.sound.rear_docked=false; await page.locator('#refresh').click(); await pause(200);
+  for (const width of [320,360,412]) {
+    await page.setViewportSize({width,height:900});
+    check(await page.locator('#room-setup .setup-row:not(.sound-note)').evaluateAll(rows=>rows.every(row=>{const panel=row.closest('.panel').getBoundingClientRect(),button=row.querySelector('button').getBoundingClientRect(),label=row.firstElementChild.getBoundingClientRect();return button.right<=panel.right-1 && label.right<=button.left;})),'room setup buttons stay inside their panel with a long status at '+width);
+  }
+  await page.setViewportSize({width:390,height:844});
+  state.sound.rear_docked=false; await page.locator('#refresh:visible, #refresh-footer:visible').first().click(); await pause(200);
   check(!(await page.locator('#calibrate').isDisabled()) && await page.locator('#calibration-value').textContent()==='Ready','calibration ready with rear speakers undocked');
   await page.locator('#calibrate').click();
   await page.waitForFunction(()=>document.querySelector('#calibration-value').textContent==='Step 1 starting');
   check(lastPayload?.action==='calibrate' && Object.keys(lastPayload).length===1,'calibrate sends a fixed control without a value');
   check(await page.locator('#calibrate').isDisabled() && await page.locator('#sub-pair').isDisabled(),'setup controls wait while calibration runs');
-  state.setup={sub_pairing:false,calibration:'Step 1 done'}; await page.locator('#refresh').click(); await pause(200);
+  state.setup={sub_pairing:false,calibration:'Step 1 done'}; await page.locator('#refresh:visible, #refresh-footer:visible').first().click(); await pause(200);
   check(!(await page.locator('#calibrate').isDisabled()),'calibration step 2 can start after step 1');
-  state.setup={sub_pairing:false}; await page.locator('#refresh').click(); await pause(200);
+  state.setup={sub_pairing:false}; await page.locator('#refresh:visible, #refresh-footer:visible').first().click(); await pause(200);
   await page.locator('#sub-pair').click();
   await page.waitForFunction(()=>document.querySelector('#sub-value').textContent.startsWith('Pairing'));
   check(lastPayload?.action==='sub_pair' && (await page.locator('#message').textContent()).includes('back of the subwoofer'),'subwoofer pairing explains the subwoofer button');
   check(await page.locator('#sub-pair').isDisabled(),'pairing button waits while the bar is pairing');
-  state.setup={sub_pairing:false,subwoofer:'Connected'}; await page.locator('#refresh').click(); await pause(200);
+  state.setup={sub_pairing:false,subwoofer:'Connected'}; await page.locator('#refresh:visible, #refresh-footer:visible').first().click(); await pause(200);
   check(await page.locator('#sub-value').textContent()==='Connected','subwoofer connection reported');
-  delete state.setup; delete state.sound.audio_format; state.sound.rear_docked=true; await page.locator('#refresh').click(); await pause(200);
+  delete state.setup; delete state.sound.audio_format; state.sound.rear_docked=true; await page.locator('#refresh:visible, #refresh-footer:visible').first().click(); await pause(200);
   await page.locator('[data-level=atmos] [data-value="2"]').click();
   await page.waitForFunction(()=>document.querySelector('#atmos-value').textContent==='High');
   check(state.sound.atmos===2,'Atmos height cycle confirms readback');
@@ -687,10 +756,11 @@ try {
   await page.locator('.device-details summary').click();
   const beforeIdle=stateGets;await pause(1200);
   check(stateGets===beforeIdle,'idle browser never polls the state endpoint');
-  state=initial();await page.locator('#refresh').click();await pause(200);
-  for (const width of [320,390,650,768,900,1024,1440,1920,2560]) {
+  state=initial();await page.locator('#refresh:visible, #refresh-footer:visible').first().click();await pause(200);
+  for (const width of [320,390,650,768,900,1024,1200,1240,1440,1920,2560]) {
     await page.setViewportSize({width,height:900});
     check(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'no horizontal overflow at '+width);
+    check(await page.locator('.segmented').evaluateAll(rows=>rows.filter(e=>e.getBoundingClientRect().height>0).every(e=>e.scrollWidth<=e.clientWidth+1)),'every level button shows whole at '+width);
     check(await page.locator('button,summary,select,input[type=range],input[type=number]').evaluateAll(elements=>elements.filter(e=>e.getBoundingClientRect().height>0).every(e=>{const r=e.getBoundingClientRect();return r.height>=44 && r.width>=44;})),'44px touch targets for all visible controls at '+width);
     if(width>=900) check(await page.locator('.mode-panel').evaluate(e=>e.getBoundingClientRect().right)<=await page.locator('.tuning-column').evaluate(e=>e.getBoundingClientRect().left),'sound and tuning form separate desktop columns');
     const leftBox=await page.locator('.mode-panel').boundingBox();
@@ -700,7 +770,7 @@ try {
 
   }
   await page.setViewportSize({width:320,height:920});
-  state=initial();state.input='Bluetooth';state.bluetooth={...state.bluetooth,selected:true,connected:true,audio:'Streaming',peer_name:'Example phone'}; await page.locator('#refresh').click();
+  state=initial();state.input='Bluetooth';state.bluetooth={...state.bluetooth,selected:true,connected:true,audio:'Streaming',peer_name:'Example phone'}; await page.locator('#refresh:visible, #refresh-footer:visible').first().click();
   await pause(200);
   await mkdir(new URL('build/',root),{recursive:true});
   check(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'Bluetooth transport fits at 320px');
@@ -724,6 +794,56 @@ try {
   await page.screenshot({path:fileURLToPath(new URL('build/webremote-mobile-new.png',root)),fullPage:true});
   await page.setViewportSize({width:1200,height:900});
   await page.screenshot({path:fileURLToPath(new URL('build/webremote-desktop-new.png',root)),fullPage:true});
+  // Section navigation: a column beside the panels on wide screens, a row of
+  // chips stuck under the header on phones, where Refresh moves to the foot.
+  const navLayout=()=>page.evaluate(()=>{
+    const nav=document.querySelector('#section-nav'),box=nav.getBoundingClientRect(),shown=e=>e.getBoundingClientRect().width>0;
+    return {direction:getComputedStyle(nav).flexDirection,position:getComputedStyle(nav).position,right:box.right,top:box.top,height:box.height,
+      panels:document.querySelector('.listening').getBoundingClientRect().left,
+      follows:[...nav.querySelectorAll('a')].every(a=>a.hidden===document.querySelector(a.getAttribute('href')).hidden),
+      links:[...nav.querySelectorAll('a')].filter(a=>!a.hidden).length,
+      refresh:shown(document.querySelector('#refresh')),footer:shown(document.querySelector('#refresh-footer')),
+      mirrored:document.querySelector('#refresh-footer').disabled===document.querySelector('#refresh').disabled,
+      online:document.querySelector('#connection').dataset.state==='online',connection:shown(document.querySelector('#connection')),
+      overflow:document.documentElement.scrollWidth>innerWidth};
+  });
+  let nav=await navLayout();
+  check(nav.direction==='column' && nav.right<=nav.panels && nav.position==='sticky' && nav.links>=4,'wide screens: the sections are a sticky column left of the panels');
+  check(nav.follows,'a section hidden by the model hides its link');
+  check(nav.refresh && !nav.footer && nav.online && nav.connection && !nav.overflow,'wide screens keep Refresh and Connected in the header');
+  await page.setViewportSize({width:390,height:920});
+  nav=await navLayout();
+  check(nav.direction==='row' && nav.position==='sticky' && nav.height<=60 && !nav.overflow,'phones: the sections are one sticky row of chips that scrolls sideways');
+  check(!nav.refresh && nav.footer && nav.mirrored,'phones: Refresh moves to the foot of the page and follows the header button');
+  check(nav.online && !nav.connection,'phones: Connected is hidden while online');
+  await page.locator('#refresh').evaluate(button=>button.disabled=true);
+  check(await page.waitForFunction(()=>document.querySelector('#refresh-footer').disabled).then(()=>true,()=>false),'the foot Refresh is disabled with the header one');
+  await page.locator('#refresh').evaluate(button=>button.disabled=false);
+  await page.waitForFunction(()=>!document.querySelector('#refresh-footer').disabled);
+  const navTarget=await page.locator('#section-nav a:not([hidden])').evaluateAll(links=>{
+    const folded=links.map(a=>document.querySelector(a.getAttribute('href'))).find(e=>e.tagName==='DETAILS');
+    if(!folded) return null;
+    folded.open=false;
+    return '#'+folded.id;
+  });
+  check(navTarget!==null,'a folded section is reachable from the chips');
+  await page.evaluate(()=>scrollTo(0,0));
+  await page.locator(`#section-nav a[href="${navTarget}"]`).click();
+  check(await page.locator(navTarget).evaluate(e=>e.open && e===document.activeElement),'a chip opens its folded section and moves focus there');
+  await page.waitForFunction(target=>{const top=document.querySelector(target).getBoundingClientRect().top,nav=document.querySelector('#section-nav').getBoundingClientRect();return top>=nav.bottom-1 || scrollY+innerHeight>=document.documentElement.scrollHeight-1;},navTarget);
+  check(await page.evaluate(target=>{const top=document.querySelector(target).getBoundingClientRect().top,nav=document.querySelector('#section-nav').getBoundingClientRect();return nav.top===0 && top>=nav.bottom-1;},navTarget),'the section lands below the stuck chips, not behind them');
+  await page.waitForTimeout(1200);
+  check(await page.locator(`#section-nav a[href="${navTarget}"]`).getAttribute('aria-current')==='location' && await page.locator('#section-nav a[aria-current]').count()===1,'the chip clicked stays the current one after the page scrolls');
+  check(await page.locator(`#section-nav a[href="${navTarget}"]`).evaluate(a=>{const r=a.getBoundingClientRect(),n=a.parentElement.getBoundingClientRect();return r.left>=n.left+16 && r.right<=n.right-16;}),'the current chip is scrolled well into the row, not cut at an edge');
+  await page.evaluate(()=>scrollTo(0,0));
+  await pause(200);
+  check(await page.locator(`#section-nav a[href="${navTarget}"]`).getAttribute('aria-current')==='location','the chip clicked stays current until the reader scrolls');
+  await page.mouse.move(195,500);
+  await page.mouse.wheel(0,400);
+  await page.mouse.wheel(0,-800);
+  await page.waitForFunction(()=>document.querySelector('#section-nav a[aria-current]')?.getAttribute('href')==='#listening');
+  check(true,'scrolling back to the top by hand makes Listening current');
+  await page.setViewportSize({width:1200,height:900});
   // Reproducible README images use feature discovery and sample state only.
   screenshotFeatures={schema:1,model:'bar91',name:'BAR 9.1',
     actions:await page.locator('[data-action]').evaluateAll(elements=>[...new Set([...elements.map(e=>e.dataset.action),'av_sync_set'])]),
@@ -740,6 +860,11 @@ try {
   await page.setViewportSize({width:1200,height:1050});
   await page.reload();
   await page.waitForFunction(()=>document.querySelector('#bass-offset').value==='-1.5' && !document.querySelector('#bass-offset-save').disabled);
+  for (const width of [1200,1240,1280,1024]) {
+    await page.setViewportSize({width,height:1050});
+    check(await page.locator('.segmented').evaluateAll(rows=>rows.filter(e=>e.getBoundingClientRect().height>0).every(e=>e.scrollWidth<=e.clientWidth+1)),'the six center levels show whole beside the section menu at '+width);
+  }
+  await page.setViewportSize({width:1200,height:1050});
   await populateMonitorHistory();
   await page.evaluate(()=>document.activeElement.blur());
   check(await page.locator('.battery,.sub-caption,.bass-caption').evaluateAll(labels=>labels.filter(e=>e.getBoundingClientRect().height>0).every(e=>{const a=e.getBoundingClientRect(),b=e.closest('.visualization').getBoundingClientRect();return a.left>=b.left && a.right<=b.right && a.top>=b.top && a.bottom<=b.bottom;})),'larger speaker labels remain inside the illustration without clipping');
@@ -762,6 +887,276 @@ try {
   const soundBox=await page.locator('.sound-grid').boundingBox();
   const setupBox=await page.locator('#room-setup').boundingBox();
   await page.screenshot({path:fileURLToPath(new URL('build/readme-advanced.png',root)),fullPage:true,clip:{x:soundBox.x,y:soundBox.y+await page.evaluate(()=>scrollY),width:soundBox.width,height:setupBox.y+setupBox.height-soundBox.y}});
+  // Timers on the bar's display (extension bar91.timer).
+  screenshotFeatures={...screenshotFeatures,extensions:[...screenshotFeatures.extensions,{id:'bar91.timer',component:'timer',included:true,actions:['bar91.timer.start','bar91.timer.cancel','bar91.timer.extend']}]};
+  state.extensions={...state.extensions,'bar91.timer':{timers:[]}};
+  await page.setViewportSize({width:390,height:920});
+  await page.reload();
+  await page.waitForFunction(()=>!document.querySelector('#timer-panel').hidden && !document.querySelector('#timer-start').disabled);
+  const timers=()=>state.extensions['bar91.timer'].timers;
+  check(await page.locator('#timer-minutes').inputValue()==='5' && await page.locator('#timer-text').getAttribute('placeholder')==='e.g. Pizza' && (await page.locator('#timer-start').textContent())==='Start 5-minute timer','timer defaults: 5 minutes, name optional, Start says what it starts');
+  check(await page.locator('#timer-recent').isHidden() && await page.locator('#timer-list').isHidden(),'no recent or running timers at first');
+  check(await page.locator('#timer-options').evaluate(d=>!d.open) && await page.locator('#timer-explain').evaluate(d=>!d.open),'options and what will happen are folded by default');
+  check(/^Rings at \d{1,2}:\d\d(?: [AP]M)? · what will happen\?$/.test(await page.locator('#timer-explain-summary').textContent()) && (await page.locator('#timer-options-summary').textContent())==='Chime unless watching TV · no countdown','the folded rows still say when it rings and which options apply');
+  await page.locator('#timer-more').click();
+  await page.locator('#timer-more').click();
+  check(await page.locator('#timer-minutes').inputValue()==='7' && await page.locator('[data-minutes="5"]').getAttribute('aria-pressed')==='false','+ adds a minute and leaves the presets');
+  await page.locator('#timer-options summary').click();
+  await page.locator('#timer-volume').fill('31');
+  check(await page.locator('#timer-start').isDisabled() && /Volume: 1 to 30/.test(await page.locator('#timer-state').textContent()),'a volume above 30 is refused');
+  await page.locator('#timer-volume').fill('10');
+  await page.locator('#timer-text').fill('pâtes');
+  await page.locator('[data-minutes="10"]').click();
+  check(await page.locator('[data-minutes="10"]').getAttribute('aria-pressed')==='true' && (await page.locator('#timer-start').textContent())==='Start 10-minute timer','a preset is marked and named on Start');
+  await page.locator('#timer-countdown').check();
+  check((await page.locator('#timer-options-summary').textContent())==='Chime unless watching TV · countdown on the bar','the options summary follows the switches');
+  await page.locator('#timer-explain summary').click();
+  check(/^TIME'S UP PATES scrolls on the bar\. A chime rings for 30 s at volume 10 or more, unless you're watching TV\.$/.test(await page.locator('#timer-explain-end').textContent()) && /9'59/.test(await page.locator('#timer-explain-now').textContent()),'what will happen names the text, the chime and the countdown');
+  await page.locator('#timer-explain summary').click();
+  await page.locator('#timer-start').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.timer-item').length===1);
+  check((await page.locator('#section-nav [data-badge=timers]').textContent())==='1' && await page.locator('#section-nav a[href="#timer-panel"]').getAttribute('aria-label')==='Timers, 1 running','the Timers chip counts the running timers');
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.timer.start',parameters:{text:'PATES',duration_s:600,countdown:true,sound:'unless_tv',sound_volume:10,ring_s:30}}),'start sends the folded text, the duration in seconds, the countdown choice and the sound (unless TV, volume at least 10, 30 s by default)');
+  check(await page.locator('#timer-text').inputValue()==='','the name clears after a timer starts');
+  await page.waitForFunction(()=>!document.querySelector('#timer-toast').hidden);
+  await page.waitForFunction(()=>document.querySelector('.timer-item.just-started'));
+  check(await page.locator('.timer-item.just-started').evaluate(e=>{const r=e.getBoundingClientRect();return r.top>=0 && r.bottom<=innerHeight;}),'the page scrolls to the timer just started, highlighted');
+  check(/^Pates started\. Rings at \d{1,2}:\d\d(?: [AP]M)?\.$/.test(await page.locator('#timer-toast-text').textContent()),'a toast confirms the start with Undo');
+  check((await page.locator('.timer-recent-item').allTextContents()).join('|')==='Pates · 10 min','the timer joins the recent ones');
+  check(/^(10:00|9:5\d)$/.test(await page.locator('.timer-left').textContent()) && /^Ends at \d{1,2}:\d\d(?: [AP]M)? · on the bar · chime unless TV$/.test(await page.locator('.timer-item .timer-detail').textContent()),'the running timer shows its time left, its end and its options');
+  const timeBefore=await page.locator('.timer-left').textContent();
+  check(await page.waitForFunction(before=>document.querySelector('.timer-left').textContent!==before,timeBefore,{timeout:3000}).then(()=>true,()=>false),'the time left counts down between updates');
+  check(await page.locator('#timer-new').isHidden() && await page.locator('#timer-recent').isHidden() && await page.locator('#timer-add-another').isVisible(),'with a timer running, the form folds behind Add another timer');
+  await page.locator('#timer-panel').screenshot({path:fileURLToPath(new URL('build/timer-panel-folded.png',root))});
+  await page.locator('#timer-add-another').click();
+  check(await page.locator('#timer-new').isVisible() && await page.locator('#timer-recent').isVisible() && await page.locator('#timer-add-another').isHidden() && await page.locator('#timer-minutes').evaluate(e=>e===document.activeElement),'Add another timer opens the form, minutes first');
+  await page.locator('#timer-text').fill('Pates');
+  await page.waitForFunction(()=>document.querySelector('#timer-start').disabled);
+  check(/^Pates is already running\. Choose another name, like Pates 2\.$/.test(await page.locator('#timer-text-error').textContent()) && await page.locator('#timer-text').getAttribute('aria-invalid')==='true','a second timer with the same name is refused under the field, with a way out');
+  check(await page.locator('.timer-recent-item').isDisabled(),'a recent timer that is running cannot start twice');
+  await page.locator('#timer-text').fill('');
+  await page.locator('#timer-undo').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.timer-item').length===0);
+  check(await page.locator('#section-nav [data-badge=timers]').isHidden() && await page.locator('#section-nav a[href="#timer-panel"]').getAttribute('aria-label')===null,'the count leaves the Timers chip with the last timer');
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.timer.cancel',parameters:{id:'t1'}}) && await page.locator('#timer-toast').isHidden(),'Undo cancels the timer just started');
+  await page.locator('.timer-recent-item').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.timer-item').length===1);
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.timer.start',parameters:{text:'PATES',duration_s:600,countdown:true,sound:'unless_tv',sound_volume:10,ring_s:30}}),'a recent timer starts again in one tap, with its options');
+  await page.locator('#timer-add-another').click();
+  await page.locator('[data-minutes="1"]').click();
+  await page.locator('#timer-countdown').uncheck();
+  await page.locator('[data-sound="off"]').click();
+  check(await page.locator('#timer-sound-options').isHidden() && (await page.locator('#timer-options-summary').textContent())==='No chime · no countdown' && /^Ends at /.test(await page.locator('#timer-explain-summary').textContent()),'volume and ringing time hide when the chime is off');
+  await page.locator('#timer-start').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.timer-item').length===2);
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.timer.start',parameters:{duration_s:60,countdown:false,sound:'off'}}),'a timer without a name sends no text; the chime can be turned off');
+  check(await page.locator('.timer-name').evaluateAll(names=>names.some(n=>n.textContent==='Timer')),'a timer without a name is listed as Timer');
+  await page.locator('#timer-add-another').click();
+  await page.waitForFunction(()=>document.querySelector('#timer-start').disabled);
+  check(/^Give this one a name: a timer without a name is already running\.$/.test(await page.locator('#timer-text-error').textContent()) && await page.locator('#timer-text').getAttribute('aria-invalid')==='false' && await page.locator('#timer-text-error').evaluate(e=>e.classList.contains('timer-hint')),'after an unnamed timer, the empty name is a calm hint, not an error');
+  check((await page.locator('.timer-recent-item').allTextContents()).join('|')==='1 min|Pates · 10 min','recent timers: the last one first');
+  await page.reload();
+  await page.waitForFunction(()=>document.querySelectorAll('.timer-item').length===2);
+  check(await page.locator('[data-sound="off"]').getAttribute('aria-checked')==='true' && !(await page.locator('#timer-countdown').isChecked()) && (await page.locator('.timer-recent-item').count())===2,'options and recent timers are kept on this device');
+  await page.locator('#timer-add-another').click();
+  check(await page.locator('#timer-recent .recent-forget').first().getAttribute('aria-label')==='Forget 1 min','each recent timer has a × to forget it');
+  await page.locator('#timer-recent .recent-forget').first().click();
+  check((await page.locator('.timer-recent-item').allTextContents()).join('|')==='Pates · 10 min' && await page.locator('#timer-recent .recent-forget').evaluate(e=>e===document.activeElement),'× forgets a recent timer, the focus on the next ×');
+  check(JSON.parse(await page.evaluate(()=>localStorage.getItem('jbl-timer-recent'))).length===1,'the recent timer is forgotten on this device');
+  await page.locator('#timer-new-close').click();
+  check(await page.locator('#timer-new').isHidden() && await page.locator('#timer-add-another').evaluate(e=>e===document.activeElement),'the form folds again with its close button');
+  await page.locator('#timer-add-another').click();
+  await page.locator('#timer-options summary').click();
+  await page.locator('[data-sound="always"]').focus();
+  await page.keyboard.press('ArrowLeft');
+  check(await page.locator('[data-sound="unless_tv"]').getAttribute('aria-checked')==='true','arrow keys move the chime choice');
+  await page.locator('#timer-options summary').click();
+  const pates=page.locator('.timer-item').filter({hasText:'Pates'});
+  check(await pates.locator('.timer-cancel').getAttribute('aria-label')==='Cancel Pates' && (await pates.locator('button').count())===2,'a running timer has +1 min and × to cancel, nothing else');
+  check(await page.locator('#timer-chip').isVisible() && (await page.locator('#timer-chip-label').textContent())==='2 timers' && /^next \d+:\d\d$/.test(await page.locator('#timer-chip-time').textContent()) && (await page.locator('#timer-chip-rings .timer-ring').count())===2,'at the top of the page, a ring per timer and the next end');
+  await page.evaluate(()=>scrollTo(0,0));
+  await page.locator('#timer-chip').click();
+  check(await page.waitForFunction(()=>{const r=document.querySelector('#timer-panel').getBoundingClientRect();return r.top>=-2 && r.top<innerHeight/2;},null,{timeout:3000}).then(()=>true,()=>false),'a tap on the rings leads to the timers');
+  const leftBefore=timers().find(t=>t.text==='PATES').remaining_ms;
+  timers().find(t=>t.text==='PATES').remaining_ms=leftBefore/2;
+  await page.waitForFunction(()=>Math.abs(Number(document.querySelector('[data-timer="t2"] .timer-ring-left')?.getAttribute('stroke-dashoffset'))-56.5)<2);
+  check(true,'the ring fills as the end nears: half the time gone, half full');
+  check(await pates.locator('.timer-add-one').isVisible() && (await pates.locator('.timer-add-one').textContent())==='+1 min','+1 min is at hand under the time left');
+  await pates.locator('.timer-add-one').click();
+  await page.waitForFunction(()=>!document.querySelector('#timer-panel .timer-add')?.disabled);
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.timer.extend',parameters:{id:'t2',add_s:60}}) && timers().find(t=>t.text==='PATES').remaining_ms>leftBefore/2,'+1 min sends the timer id and 60 s');
+  check(await page.waitForFunction(()=>Number(document.querySelector('[data-timer="t2"] .timer-ring-left')?.getAttribute('stroke-dashoffset'))>58,null,{timeout:3000}).then(()=>true,()=>false),'time added empties the ring a little, it does not fill it');
+  await page.locator('.timer-item').filter({hasText:/^Timer/}).locator('.timer-cancel').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.timer-item').length===1);
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.timer.cancel',parameters:{id:'t3'}}),'× cancels the timer in one tap');
+  check((await page.locator('#timer-chip-label').textContent())==='Pates' && (await page.locator('#timer-chip-rings .timer-ring').count())===1,'one timer: its name at the top');
+  state.power='Standby';
+  await page.waitForFunction(()=>document.querySelector('#power-label').textContent==='Turn on');
+  check(!(await page.locator('#timer-start').isDisabled()) && !(await page.locator('.timer-cancel').isDisabled()),'timers can be started and cancelled with the bar in standby');
+  state.extensions['bar91.timer'].timers[0]={...timers()[0],ringing:true,remaining_ms:0};
+  await page.waitForFunction(()=>document.querySelector('.timer-item.ringing'));
+  check(/press any key on the JBL remote/.test(await page.locator('.timer-item.ringing').textContent()) && (await page.locator('.timer-stop').textContent())==='Stop','a ringing timer says how to stop it');
+  check(await page.locator('#timer-chip').evaluate(e=>e.classList.contains('ringing')) && (await page.locator('#timer-chip-label').textContent())==="Time's up" && (await page.locator('#timer-chip-time').textContent())==='Pates','the rings at the top say time is up');
+  await page.evaluate(()=>scrollTo(0,0));
+  await page.locator('.listening').screenshot({path:fileURLToPath(new URL('build/timer-chip.png',root))});
+  timers().push({id:'t8',text:'',countdown:false,sound:'off',remaining_ms:200000,duration_ms:300000,ringing:false});
+  await page.setViewportSize({width:1200,height:900});
+  await page.waitForFunction(()=>document.querySelectorAll('#timer-chip-rings .timer-ring').length===2);
+  await page.evaluate(()=>scrollTo(0,0));
+  await page.locator('.listening').screenshot({path:fileURLToPath(new URL('build/timer-chip-desktop.png',root)),clip:undefined});
+  timers().pop();
+  await page.setViewportSize({width:390,height:920});
+  await page.waitForFunction(()=>document.querySelectorAll('.timer-item').length===1);
+  timers().push({id:'t9',text:'LESSIVE',countdown:true,sound:'always',remaining_ms:754000,duration_ms:1800000,ringing:false});
+  await page.waitForFunction(()=>document.querySelectorAll('.timer-item').length===2);
+  await page.evaluate(()=>document.activeElement.blur());
+  await page.locator('#timer-text').fill('pizza');
+  await page.locator('#timer-panel').screenshot({path:fileURLToPath(new URL('build/timer-panel.png',root))});
+  await page.locator('#timer-options summary').click();
+  await page.locator('#timer-explain summary').click();
+  await page.evaluate(()=>document.activeElement.blur());
+  await page.locator('#timer-panel').screenshot({path:fileURLToPath(new URL('build/timer-panel-open.png',root))});
+  await page.locator('#timer-text').fill('');
+  await page.setViewportSize({width:320,height:900});
+  check(await page.locator('#timer-panel').evaluate(panel=>{const box=panel.getBoundingClientRect();return [...panel.querySelectorAll('input,button,.timer-item')].filter(e=>e.getBoundingClientRect().height>0 && !e.closest('.timer-toast')).every(e=>{const r=e.getBoundingClientRect();return r.left>=box.left-1 && r.right<=box.right+1;});}),'timer controls stay inside the panel at 320 px');
+  check(await page.locator('#timer-panel button').evaluateAll(buttons=>buttons.filter(b=>b.getBoundingClientRect().height>0).every(b=>b.getBoundingClientRect().height>=44)),'timer buttons have 44 px targets');
+  await page.locator('#timer-options summary').click();
+  await page.locator('#timer-explain summary').click();
+  timers().pop();
+  await page.waitForFunction(()=>document.querySelectorAll('.timer-item').length===1);
+  await page.locator('.timer-stop').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.timer-item').length===0);
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.timer.cancel',parameters:{id:'t2'}}),'Stop sends the timer id');
+  // Messages on the bar's display (extension bar91.display-message).
+  screenshotFeatures={...screenshotFeatures,extensions:[...screenshotFeatures.extensions,{id:'bar91.display-message',component:'messages',included:true,actions:['bar91.display-message.show','bar91.display-message.cancel']}]};
+  state.extensions={...state.extensions,'bar91.display-message':{messages:[]}};
+  await page.setViewportSize({width:390,height:920});
+  await page.reload();
+  await page.waitForFunction(()=>!document.querySelector('#messages-panel').hidden);
+  const msgs=()=>state.extensions['bar91.display-message'].messages;
+  check(await page.locator('#section-nav [data-badge=messages]').isHidden() && await page.locator('#section-nav a[href="#messages-panel"]').isVisible(),'the Messages chip appears with its panel, without a count while nothing is shown');
+  check(await page.locator('#messages-current').isHidden() && await page.locator('#message-send').isDisabled() && (await page.locator('#message-options-summary').textContent())==='Until cleared' && await page.locator('#message-stop-on-key').isChecked(),'messages: nothing on the bar, Send waits for a text; by default until cleared, or a key on the JBL remote');
+  await page.locator('#message-input').fill('Frigo fermé');
+  check((await page.locator('#message-preview').textContent())==='The bar shows: FRIGO FERME' && /^Shows until cleared, or until someone presses a key on the JBL remote, after the bar's own messages/.test(await page.locator('#message-explain').textContent()),'the text is previewed as the bar shows it, with what will happen');
+  await page.locator('#message-input').fill('Frigo ouvert !');
+  check(await page.locator('#message-send').isDisabled() && /Letters, digits/.test(await page.locator('#message-preview').textContent()) && await page.locator('#message-input').getAttribute('aria-invalid')==='true','a character the display cannot show is refused under the field');
+  await page.locator('#message-input').fill('Frigo ouvert');
+  await page.locator('#message-options summary').click();
+  await page.locator('[data-mode="passes"]').click();
+  await page.locator('#message-options summary').click();
+  await page.locator('#message-send').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.message-item').length===1);
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.display-message.show',parameters:{text:'Frigo ouvert',repeat:1,stop_on_key:true}}) && await page.locator('#message-input').inputValue()==='','a message without a name is sent once, cleared by a key, and the field clears');
+  check(/^Unnamed · last time or a key · on the bar now$/.test(await page.locator('.message-detail').textContent()) && (await page.locator('.message-item .message-text').textContent())==='FRIGO OUVERT','the message on the bar is listed, unnamed');
+  await page.locator('#message-input').fill('Colis livre');
+  await page.locator('#message-id').fill('colis');
+  await page.locator('#message-stop-on-key').uncheck();
+  await page.locator('#message-options summary').click();
+  await page.locator('[data-mode="duration"]').click();
+  await page.locator('[data-duration="900"]').click();
+  check((await page.locator('#message-options-summary').textContent())==='For 15 min' && await page.locator('#message-passes-row').isHidden(),'how long: for a while, 15 min, the count hidden');
+  await page.locator('#message-send').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.message-item').length===2);
+  check((await page.locator('#section-nav [data-badge=messages]').textContent())==='2' && await page.locator('#section-nav a[href="#messages-panel"]').getAttribute('aria-label')==='Messages, 2 messages','the Messages chip counts the messages on the bar');
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.display-message.show',parameters:{text:'Colis livre',id:'colis',duration_s:900}}),'a named message for 15 min sends its id and duration; without the key option, no stop_on_key');
+  check(/^colis · (15:00|14:5\d) left · waiting$/.test(await page.locator('.message-item').nth(1).locator('.message-detail').textContent()),'a named message waiting its turn, with its time left');
+  await page.locator('[data-mode="forever"]').click();
+  await page.locator('#message-input').fill('Porte');
+  await page.locator('#message-id').fill('colis');
+  check(/It replaces the message named colis\.$/.test(await page.locator('#message-explain').textContent()),'the same name says it replaces the message');
+  await page.locator('#message-id').fill('Mauvais nom');
+  check(await page.locator('#message-send').isDisabled() && /^Name: lower-case/.test(await page.locator('#message-state').textContent()),'an invalid name is refused');
+  await page.locator('#message-id').fill('');
+  check((await page.locator('#message-clear-unnamed').count())===0,'no separate Clear the unnamed message: its line has ×');
+  await page.locator('.message-item').filter({hasText:'Unnamed'}).locator('.timer-cancel').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.message-item').length===1);
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.display-message.cancel',parameters:{id:'default'}}),'the unnamed message\'s × cancels id default');
+  check((await page.locator('.timer-recent-item').filter({hasText:'FRIGO'}).count())===1 && (await page.locator('#message-recent .timer-recent-item').allTextContents()).join('|')==='COLIS LIVRE · for 15 min|FRIGO OUVERT · once','recent messages, the last first');
+  await page.locator('#message-recent .timer-recent-item').nth(1).click();
+  await page.waitForFunction(()=>document.querySelectorAll('.message-item').length===2);
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.display-message.show',parameters:{text:'FRIGO OUVERT',repeat:1,stop_on_key:true}}),'a recent message is sent again in one tap, with its key option');
+  await page.locator('.message-item').filter({hasText:'COLIS'}).locator('.timer-cancel').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.message-item').length===1);
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.display-message.cancel',parameters:{id:'colis'}}),'× clears one message by its id');
+  msgs().push({id:'porte',named:true,text:'PORTE',mode:'forever',showing:false});
+  await page.waitForFunction(()=>document.querySelectorAll('.message-item').length===2);
+  await page.evaluate(()=>document.activeElement.blur());
+  await page.locator('#messages-panel').screenshot({path:fileURLToPath(new URL('build/messages-panel.png',root))});
+  await page.locator('#message-clear-all').click();
+  check(/^Tap again to clear all 2$/.test(await page.locator('#message-clear-all').textContent()) && msgs().length===2,'Clear all asks for a second tap');
+  await page.locator('#message-clear-all').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.message-item').length===0);
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.display-message.cancel'}) && await page.locator('#messages-current').isHidden(),'the second tap clears every message (cancel without an id)');
+  state.power='Standby';
+  await page.waitForFunction(()=>document.querySelector('#power-label').textContent==='Turn on');
+  await page.locator('#message-input').fill('Bonne nuit');
+  check(!(await page.locator('#message-send').isDisabled()),'messages can be sent with the bar in standby');
+  check(await page.locator('#message-when-on-row').isHidden(),'no Wait until the bar is on with a remote that does not know it');
+  state.extensions['bar91.display-message'].options=['stop_on_key','when_on'];
+  await page.waitForFunction(()=>!document.querySelector('#message-when-on-row').hidden);
+  check(!(await page.locator('#message-when-on').isChecked()),'Wait until the bar is on: offered, off by default');
+  await page.locator('#message-when-on').check();
+  check(/^Once the bar is on \(now if it is\), shows until cleared/.test(await page.locator('#message-explain').textContent()),'what will happen says it waits for the bar to be on');
+  await page.locator('#message-send').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.message-item.held').length===1);
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.display-message.show',parameters:{text:'Bonne nuit',forever:true,when_on:true}}),'the message is sent with when_on');
+  check(/· when the bar is turned on$/.test(await page.locator('.message-item.held .message-detail').textContent()) && (await page.locator('#message').textContent()).includes('Message kept for when the bar is turned on.'),'a held message says it shows when the bar is turned on');
+  check((await page.locator('#message-recent .timer-recent-item').first().textContent()).endsWith('· when on'),'the recent message keeps the option');
+  await page.locator('#messages-panel').screenshot({path:fileURLToPath(new URL('build/messages-when-on.png',root))});
+  const recentMessages=await page.locator('#message-recent .timer-recent-item').allTextContents();
+  const forgetLabel=await page.locator('#message-recent .recent-forget').first().getAttribute('aria-label');
+  check(/^Forget [A-Z ]+, /.test(forgetLabel),'each recent message has a × to forget it: '+forgetLabel);
+  await page.locator('#message-recent .recent-forget').first().click();
+  check(JSON.stringify(await page.locator('#message-recent .timer-recent-item').allTextContents())===JSON.stringify(recentMessages.slice(1)) && await page.locator('#message-recent .recent-forget').first().evaluate(e=>e===document.activeElement),'× forgets a recent message, the focus on the next ×');
+  await page.locator('#message-when-on').uncheck();
+  await page.locator('.message-item.held .timer-cancel').click();
+  await page.waitForFunction(()=>document.querySelectorAll('.message-item').length===0);
+  // The standby clock (extension bar91.display-clock), in the Messages panel.
+  check(await page.locator('#message-clock-section').isHidden(),'no clock switch when the remote has no standby clock');
+  screenshotFeatures={...screenshotFeatures,extensions:[...screenshotFeatures.extensions,{id:'bar91.display-clock',component:'display-clock',included:true,actions:['bar91.display-clock.set']}]};
+  state.extensions={...state.extensions,'bar91.display-clock':{enabled:false,when:'standby',tz:''}};
+  await page.reload();
+  // The section can show (features) a moment before the clock state renders.
+  await page.waitForFunction(()=>!document.querySelector('#message-clock-section').hidden && document.querySelector('#message-clock button[aria-pressed=true]'));
+  const clockMode=()=>page.evaluate(()=>[...document.querySelectorAll('#message-clock button')].filter(b=>b.getAttribute('aria-pressed')==='true').map(b=>b.dataset.clock).join());
+  check(await clockMode()==='off','the clock choice follows the bar: off');
+  const zone=await page.evaluate(()=>Intl.DateTimeFormat().resolvedOptions().timeZone);
+  await page.locator('#message-clock [data-clock=standby]').click();
+  await page.waitForFunction(()=>document.querySelector('#message').textContent.includes('Clock on, in standby.'));
+  check(JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.display-clock.set',parameters:{enabled:true,when:'standby',tz:zone}}) && await clockMode()==='standby','In standby sends the browser\'s time zone');
+  await page.locator('#message-clock [data-clock=always]').click();
+  await page.waitForFunction(()=>document.querySelector('#message').textContent.includes('with the bar on'));
+  check(lastPayload.parameters.when==='always' && await clockMode()==='always','Always shows it with the bar on too');
+  state.extensions['bar91.display-clock'].enabled=false;  // turned off elsewhere (Home Assistant)
+  await page.waitForFunction(()=>document.querySelector('#message-clock [data-clock=off]').getAttribute('aria-pressed')==='true');
+  check(true,'the choice follows a change made elsewhere');
+  await page.locator('#message-clock [data-clock=always]').click();
+  await page.waitForFunction(()=>document.querySelector('#message').textContent.includes('with the bar on'));
+  await page.locator('#message-clock [data-clock=off]').click();
+  await page.waitForFunction(()=>document.querySelector('#message').textContent.includes('Clock off'));
+  check(JSON.stringify(lastPayload.parameters)==='{"enabled":false}','Off sends enabled false alone');
+  state.power='On';
+  await page.setViewportSize({width:1280,height:900});
+  check(await page.evaluate(()=>{const a=document.querySelector('#timer-panel').getBoundingClientRect(),b=document.querySelector('#messages-panel').getBoundingClientRect();return Math.abs(a.top-b.top)<2 && b.left>a.right;}),'on a wide screen, Timers and Messages sit side by side');
+  await page.setViewportSize({width:320,height:900});
+  check(await page.locator('#messages-panel').evaluate(panel=>{const box=panel.getBoundingClientRect();return [...panel.querySelectorAll('input,button,.message-item')].filter(e=>e.getBoundingClientRect().height>0).every(e=>{const r=e.getBoundingClientRect();return r.left>=box.left-1 && r.right<=box.right+1;});}),'message controls stay inside the panel at 320 px');
+  check(await page.locator('#messages-panel button').evaluateAll(buttons=>buttons.filter(b=>b.getBoundingClientRect().height>0).every(b=>b.getBoundingClientRect().height>=44)),'message buttons have 44 px targets');
+  await page.locator('#message-input').fill('');
+  // Restart the soundbar (extension bar91.system), at the bottom of the System monitor.
+  screenshotFeatures={...screenshotFeatures,extensions:[...screenshotFeatures.extensions,{id:'bar91.system',component:'reboot',included:true,actions:['bar91.system.reboot']}]};
+  await page.reload();
+  await page.waitForFunction(()=>!document.querySelector('#restart-panel').hidden);
+  check(await page.locator('#restart-panel').evaluate(e=>!!e.closest('#system-panel')) && (await page.locator('#restart').textContent())==='Restart…','the restart sits at the bottom of the System monitor');
+  await page.locator('#restart').click();
+  check((await page.locator('#restart').textContent())==='Tap again to restart' && rebootCalls===0 && /Tap again within 5 seconds/.test(await page.locator('#restart-note').textContent()),'a first tap only asks for confirmation');
+  await page.locator('#restart').screenshot({path:fileURLToPath(new URL('build/restart-confirm.png',root))});
+  await page.locator('#restart').click();
+  await page.waitForFunction(()=>document.querySelector('#restart').textContent==='Restarting…');
+  for(let i=0;i<30 && rebootCalls===0;i++) await pause(100);
+  check(rebootCalls===1 && JSON.stringify(lastPayload)===JSON.stringify({action:'bar91.system.reboot',parameters:{confirm:true}}),'the second tap restarts, with confirm');
+  check(await page.locator('#restart').evaluate(b=>b.getBoundingClientRect().height>=44),'the restart button has a 44 px target');
+  state.power='On';
+  await page.setViewportSize({width:1200,height:1050});
   await page.locator('.device-details summary').click();
   check(await page.locator('#manual-row').isVisible(),'manual link shown for the declared model');
   check(await page.locator('#manual-link').getAttribute('href')==='https://example.test/manual_EN.pdf','English manual for an English browser');

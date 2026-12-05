@@ -78,6 +78,10 @@ type wakeTracker struct {
 	settledCount int
 	// manual: the owner chose the mode before the automation acted.
 	manual bool
+	// quiet: a sound woke the bar (a timer's chime: TIMER_WAKE; an
+	// announcement: ANNOUNCE_WAKE), which goes back to standby after it; no
+	// mode is applied or remembered while it plays (see endQuiet).
+	quiet string
 	// requested: a mode the owner selected from the page or Home Assistant
 	// (0 Standard, 3 Smart) and that settle has not reported yet.
 	requested       bool
@@ -104,6 +108,9 @@ func (w *wakeTracker) observeFor(s wakeSample, keepSmart bool) (string, bool) {
 		}
 	}
 	if w.handled {
+		if w.quiet != "" {
+			return w.quiet, false
+		}
 		if w.manual {
 			return "MANUAL_MODE_THIS_WAKE", false
 		}
@@ -148,6 +155,23 @@ func (w *wakeTracker) chosen(mode uint32) {
 	w.requested, w.requestedMode = true, mode
 }
 
+// endQuiet ends a wake left alone for a sound (quiet), once the sound is over
+// and the bar was not put back in standby: the owner kept it on, by choosing
+// a source meanwhile, or the bar stays on by request. A Standard or Smart
+// choice made meanwhile is kept (MANUAL_MODE_THIS_WAKE); otherwise this wake
+// is handled from now on like any other (Standard, or the remembered mode).
+func (w *wakeTracker) endQuiet() {
+	if w.quiet == "" {
+		return
+	}
+	w.quiet = ""
+	if w.requested {
+		w.manual = true
+		return
+	}
+	w.handled, w.stable = false, 0
+}
+
 // A mode is remembered once it has stayed this many one-second samples:
 //   - settleRequested for the mode the owner selected from the page or Home
 //     Assistant: the choice is known to be intentional;
@@ -164,7 +188,7 @@ const (
 // never taken for the owner's choice; a failed wake records nothing, and a
 // standby before the window ends discards the change.
 func (w *wakeTracker) settle(s wakeSample) (uint32, bool) {
-	if !w.handled || w.failed || s.identity == "" || s.identity != w.last.identity || s.power != 1 || s.system != 0 || !s.idle || (s.mode != 0 && s.mode != 3) {
+	if !w.handled || w.quiet != "" || w.failed || s.identity == "" || s.identity != w.last.identity || s.power != 1 || s.system != 0 || !s.idle || (s.mode != 0 && s.mode != 3) {
 		w.settledCount = 0
 		return 0, false
 	}
@@ -496,7 +520,22 @@ func (r *remote) monitorAutoStandard(ctx context.Context) {
 			manualSeen = d.manualModes
 			tracker.chosen(d.manualMode)
 		}
+		// A sound that wakes the bar and puts it back afterwards (timer
+		// chime, announcement): no gesture, nothing remembered meanwhile.
+		quiet := ""
+		if r.timerWake.Load() {
+			quiet = "TIMER_WAKE"
+		} else if r.announceWake.Load() {
+			quiet = "ANNOUNCE_WAKE"
+		}
+		if quiet == "" {
+			tracker.endQuiet()
+		}
 		status, apply := tracker.observeFor(sample, remembered == "Smart")
+		if quiet != "" && sample.power == 1 && !tracker.handled && !tracker.failed {
+			tracker.handled, tracker.quiet = true, quiet
+			status, apply = quiet, false
+		}
 		if r.cfg.SmartModeMemory {
 			if mode, kept := tracker.settle(sample); kept && modeName(mode) != remembered {
 				if e := saveSmartMemory(smartMemoryPath, modeName(mode)); e != nil {

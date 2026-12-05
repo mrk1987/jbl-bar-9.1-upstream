@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -52,34 +53,47 @@ type bluetoothState struct {
 	Audio        string `json:"audio,omitempty"`
 }
 type state struct {
-	BassOffset    *bassOffsetState `json:"-"`
-	Extensions    map[string]any   `json:"extensions,omitempty"`
-	Automation    *automationState `json:"automation,omitempty"`
-	EQ            *frontEQState    `json:"eq,omitempty"`
-	System        *systemState     `json:"system,omitempty"`
-	Hostname      string           `json:"hostname,omitempty"`
-	MediaControls []string         `json:"media_controls,omitempty"`
-	Revision      uint64           `json:"revision"`
-	Sound         *soundState      `json:"sound,omitempty"`
-	Setup         *setupState      `json:"setup,omitempty"`
-	Control       *server.Control  `json:"control,omitempty"` // server-owned: the control holding the gate
-	Streaming     *streamState     `json:"streaming,omitempty"`
-	SourceState   *uint32          `json:"source_state,omitempty"`
-	WiFi          wifiState        `json:"wifi"`
-	Bluetooth     *bluetoothState  `json:"bluetooth,omitempty"`
-	Available     bool             `json:"available"`
-	Error         string           `json:"error,omitempty"`
-	Power         string           `json:"power"`
-	Mode          string           `json:"mode"`
-	Volume        *uint32          `json:"volume,omitempty"`
-	Muted         *bool            `json:"muted,omitempty"`
-	Source        *uint32          `json:"source,omitempty"`
-	Input         string           `json:"input"`
-	Uptime        int64            `json:"uptime"`
-	Watcher       string           `json:"watcher"`
-	CSRF          string           `json:"csrf"`
+	BassOffset *bassOffsetState `json:"-"`
+	Extensions map[string]any   `json:"extensions,omitempty"`
+	Automation *automationState `json:"automation,omitempty"`
+	// Ready: whether the bar is on and settled (readiness.go).
+	Ready *readyState `json:"ready,omitempty"`
+	// readyPending and readyAfterPlay are the bar's own parts of Ready,
+	// read with the rest of the snapshot.
+	readyPending, readyAfterPlay []string
+	EQ                           *frontEQState   `json:"eq,omitempty"`
+	System                       *systemState    `json:"system,omitempty"`
+	Hostname                     string          `json:"hostname,omitempty"`
+	MediaControls                []string        `json:"media_controls,omitempty"`
+	Revision                     uint64          `json:"revision"`
+	Sound                        *soundState     `json:"sound,omitempty"`
+	Setup                        *setupState     `json:"setup,omitempty"`
+	Control                      *server.Control `json:"control,omitempty"` // server-owned: the control holding the gate
+	Streaming                    *streamState    `json:"streaming,omitempty"`
+	SourceState                  *uint32         `json:"source_state,omitempty"`
+	WiFi                         wifiState       `json:"wifi"`
+	Ethernet                     ethernetState   `json:"ethernet"`
+	Bluetooth                    *bluetoothState `json:"bluetooth,omitempty"`
+	Available                    bool            `json:"available"`
+	Error                        string          `json:"error,omitempty"`
+	Power                        string          `json:"power"`
+	Mode                         string          `json:"mode"`
+	Volume                       *uint32         `json:"volume,omitempty"`
+	Muted                        *bool           `json:"muted,omitempty"`
+	Source                       *uint32         `json:"source,omitempty"`
+	Input                        string          `json:"input"`
+	Uptime                       int64           `json:"uptime"`
+	Watcher                      string          `json:"watcher"`
+	CSRF                         string          `json:"csrf"`
 }
 type device struct {
+	// ownKeyUntil (Unix ns): the remote sent a key, which raises the bar's key
+	// flag like a press on the JBL remote, until about then.
+	ownKeyUntil atomic.Int64
+	// announcing: an announcement plays, or waits to put the bar back. The
+	// kept Front EQ is not applied again meanwhile: its mute would cut the
+	// sound (announce.go).
+	announcing        atomic.Bool
 	automation        *automationState
 	automationRunning bool
 	// manualModes counts Standard/Smart selections not made by the automation;
@@ -98,6 +112,23 @@ type device struct {
 	bass        bassController
 }
 type remote struct {
+	// displayThroughGate lets the display messages run while the timer
+	// sound holds the gate for its Cast launch and volume (timer_sound_bar91.go).
+	displayThroughGate atomic.Bool
+	// timerWake: the timer sound woke the bar from standby and will put it
+	// back; the wake automation leaves the mode alone meanwhile (automation.go).
+	timerWake atomic.Bool
+	// announceWake: an announcement woke the bar from standby and will put
+	// it back; the wake automation leaves the mode alone meanwhile (announce.go).
+	announceWake atomic.Bool
+	// announcer plays announcements through the bar's Cast receiver.
+	announcer *announcer
+	// timerSounding: a timer chime rings (readiness.go).
+	timerSounding atomic.Bool
+	// ready holds since when nothing has been pending (readiness.go).
+	ready readinessTracker
+	// rebootRun replaces the restart in tests (reboot_bar91.go).
+	rebootRun     func() error
 	http          *server.Server[state]
 	backend       nativeControls
 	extensions    extension.Registry[state]
@@ -109,6 +140,10 @@ type remote struct {
 	feed          stateFeed
 	stop          <-chan struct{}
 	actionMu      sync.Mutex
+	display       *displayManager
+	displayPort   displayPort
+	timers        *timerManager
+	clock         *displayClock
 }
 
 // This native seam preserves existing Bar 9.1 fixtures. The reusable public
@@ -120,6 +155,7 @@ type nativeControls interface {
 
 func (r *remote) snapshot() state { return r.decorate(r.backend.snapshot()) }
 func (r *remote) decorate(s state) state {
+	s.Ready = r.readiness(s, time.Now())
 	values := r.extensions.State(s)
 	if len(values) != 0 {
 		merged := make(map[string]any, len(values)+len(s.Extensions))
@@ -377,7 +413,7 @@ func (d *device) bluetooth() *bluetoothState {
 func (d *device) snapshotLocked() state {
 	if e := d.identify(); e != nil {
 		d.revision++
-		s := state{BassOffset: d.bassStatus(), System: d.monitor.sample(time.Now()), Revision: d.revision, WiFi: readWiFi(), Power: "Starting", Mode: "Unknown", Input: "Unknown", Error: e.Error()}
+		s := state{BassOffset: d.bassStatus(), System: d.monitor.sample(time.Now()), Revision: d.revision, WiFi: readWiFi(), Ethernet: readEthernet(), Power: "Starting", Mode: "Unknown", Input: "Unknown", Error: e.Error()}
 		if d.automation != nil {
 			a := *d.automation
 			s.Automation = &a
@@ -405,8 +441,8 @@ func (d *device) snapshotCurrent() state {
 		s.Automation = &a
 		s.Watcher = a.Status
 	}
-	p, ep := d.read(14191893, 1)
-	system, es := d.read(12962676, 4)
+	p, ep := d.read(barPowerFlag, 1)
+	system, es := d.read(barSystemState, 4)
 	mode, em := d.read(13378532, 4)
 	if ep != nil || es != nil || em != nil {
 		s.Error = "Soundbar state is temporarily unavailable"
@@ -426,6 +462,7 @@ func (d *device) snapshotCurrent() state {
 		s.Streaming = d.streaming(v)
 	}
 	s.WiFi = readWiFi()
+	s.Ethernet = readEthernet()
 	if p == 1 && system == 0 {
 		s.Power = "On"
 	} else if system == 1 || system == 2 || system == 3 || p == 0 {
@@ -458,15 +495,39 @@ func (d *device) snapshotCurrent() state {
 	}
 	s.MediaControls = mediaCommands(s)
 	s.EQ = d.frontEQStatus(s)
+	s.readyPending, s.readyAfterPlay = d.readyParts(s)
 	return s
 }
 func (d *device) snapshot() state { d.mu.Lock(); defer d.mu.Unlock(); return d.snapshotLocked() }
+
+// markOwnKey extends the time the remote's own keys may show on the flag.
+func (d *device) markOwnKey(hold time.Duration) {
+	until := time.Now().Add(hold).UnixNano()
+	for {
+		old := d.ownKeyUntil.Load()
+		if old >= until || d.ownKeyUntil.CompareAndSwap(old, until) {
+			return
+		}
+	}
+}
+
 func (d *device) cli(ctx context.Context, args ...string) error {
 	if !d.same() {
 		return errors.New("soundbar restarted")
 	}
 	if len(args) > 0 && args[0] == "mw.iom.se" && controlBusy() {
 		return errors.New("Smart Mode automation is busy; retry shortly")
+	}
+	if len(args) > 0 && args[0] == "mw.iom.se" {
+		// The key and its hold, plus a margin for the flag to fall.
+		hold := 1500 * time.Millisecond
+		if len(args) > 2 {
+			if ms, e := strconv.Atoi(args[2]); e == nil && ms > 0 {
+				hold += time.Duration(ms) * time.Millisecond
+			}
+		}
+		d.markOwnKey(hold)
+		defer d.markOwnKey(1500 * time.Millisecond)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -877,6 +938,7 @@ func main() {
 		}
 		return
 	}
+	startLogRotation() // the service: remote.log is capped from here on
 	b, e := os.ReadFile(*path)
 	if e != nil {
 		log.Fatal(e)

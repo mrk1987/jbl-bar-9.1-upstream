@@ -116,6 +116,10 @@ func (d *device) smartModeNow() bool {
 func (d *device) followFrontEQ(ctx context.Context, report func(string)) {
 	m := &d.eq
 	n, readErr := d.readEQNative()
+	if eqRouteProblemOver(m.problem, readErr) {
+		m.problem = ""
+		m.note("Front EQ: back on a route where it can be reset")
+	}
 	levels, known := d.eqLevels()
 	changed := known && m.levelsKnown && levels != m.levels
 	decision := eqFollowDecision(n, readErr, m.native, m.expected, d.smartModeNow(), changed)
@@ -170,11 +174,19 @@ func (d *device) followFrontEQ(ctx context.Context, report func(string)) {
 }
 
 // eqDeferFor is why a new EQ cannot be applied now but can be kept for
-// later, or "" when it must be applied (or refused) now. Problems, a reset
-// pending on an applied EQ and unreadable states are never deferred.
+// later, or "" when it must be applied (or refused) now. An EQ still applied,
+// or one whose reset waits for Standard Bluetooth audio (a route problem),
+// does not prevent it: the monitor removes the old one once the route allows
+// and then applies the new one (keepFrontEQLater). Other problems and
+// unreadable states are never deferred.
+//
+// Before, an EQ still applied when the bar went to standby (its reset had
+// failed on that route) made Save EQ fail in standby with "Custom EQ is
+// still active on this input ... try again", while the page said the EQ
+// would be applied when Standard audio plays.
 func eqDeferFor(problem string, available bool, power, mode string, active bool, routeErr error) string {
 	switch {
-	case problem != "" || !available || active:
+	case !available || (problem != "" && !eqRouteProblem(problem)):
 		return ""
 	case power != "On":
 		return "standby"
@@ -189,7 +201,7 @@ func eqDeferFor(problem string, available bool, power, mode string, active bool,
 // eqDeferReason applies eqDeferFor to the bar now. Callers hold d.mu.
 func (d *device) eqDeferReason() string {
 	m := &d.eq
-	if m.problem != "" || m.active || eqParserPayload == "" {
+	if eqParserPayload == "" || (m.problem != "" && !eqRouteProblem(m.problem)) {
 		return ""
 	}
 	s := d.snapshotCurrent()
@@ -198,6 +210,50 @@ func (d *device) eqDeferReason() string {
 		_, routeErr = d.readEQNative()
 	}
 	return eqDeferFor(m.problem, s.Available, s.Power, s.Mode, m.active, routeErr)
+}
+
+// keepFrontEQLater keeps an EQ chosen while it cannot be applied now. An
+// EQ still applied with other gains is marked for removal: the monitor
+// resets it once Standard audio plays (followFrontEQ), and the keeper then
+// applies this one, which waits for no EQ to be applied (keepFrontEQ).
+// Choosing the applied EQ again cancels a removal asked before. Callers
+// hold d.mu.
+func (d *device) keepFrontEQLater(gains [5]float64, reason string) {
+	m := &d.eq
+	if m.undo == nil {
+		m.undo = &eqKeptState{keep: m.keep, kept: m.kept, offPending: m.offPending}
+	}
+	d.keepFrontEQGains(gains)
+	m.keepStable = 0
+	m.offPending = m.active && m.gains != gains
+	if *m.undo == (eqKeptState{keep: m.keep, kept: m.kept, offPending: m.offPending}) {
+		m.undo = nil // saved back to what was there: nothing to cancel
+	}
+	if m.offPending {
+		m.note("Front EQ saved (%s); it replaces the applied one when Standard audio plays", reason)
+	} else {
+		m.note("Front EQ saved (%s); it is applied when Standard audio plays", reason)
+	}
+}
+
+// cancelKeptFrontEQLater goes back to what was there before the EQ saved for
+// later (keepFrontEQLater): the EQ kept before, or none, and an EQ still
+// applied stays. It reports false when no saved EQ waits. Callers hold d.mu.
+func (d *device) cancelKeptFrontEQLater() bool {
+	m := &d.eq
+	if m.undo == nil {
+		return false
+	}
+	before := *m.undo
+	m.undo = nil
+	if before.keep {
+		d.keepFrontEQGains(before.kept)
+	} else {
+		d.forgetKeptFrontEQ()
+	}
+	m.offPending, m.keepStable = before.offPending, 0
+	m.note("Front EQ saved for later cancelled")
+	return true
 }
 
 // eqBlockDiff counts the bytes that differ between two native blocks and
@@ -260,6 +316,7 @@ func eqFollowKey(n eqNativeState, readErr error) string {
 // monitor tick. Callers hold d.mu; report names the re-apply while it runs.
 func (d *device) keepFrontEQ(ctx context.Context, report func(string)) {
 	m := &d.eq
+	m.keepDue = false
 	if !m.keep || m.active || m.problem != "" || !d.powerOn() || controlBusy() || !d.idleKeys() || d.smartModeNow() {
 		m.keepStable = 0
 		return
@@ -274,6 +331,7 @@ func (d *device) keepFrontEQ(ctx context.Context, report func(string)) {
 		return
 	}
 	if m.keepStable++; m.keepStable < eqKeepStable {
+		m.keepDue = true
 		return
 	}
 	m.keepStable = 0
@@ -284,7 +342,7 @@ func (d *device) keepFrontEQ(ctx context.Context, report func(string)) {
 		m.note("Front EQ could not be applied again: %v", e)
 		return
 	}
-	m.keepBlocked = ""
+	m.keepBlocked, m.undo = "", nil
 	m.note("Front EQ applied again")
 }
 
@@ -381,7 +439,7 @@ func (d *device) keepFrontEQGains(g [5]float64) {
 
 func (d *device) forgetKeptFrontEQ() {
 	m := &d.eq
-	m.kept, m.keep, m.keepBlocked, m.keepStable = [5]float64{}, false, "", 0
+	m.kept, m.keep, m.keepBlocked, m.keepStable, m.keepDue, m.undo = [5]float64{}, false, "", 0, false, nil
 	if e := clearKeptEQ(eqKeepPath); e != nil {
 		log.Printf("Front EQ: cannot remove the kept EQ: %v", e)
 	}

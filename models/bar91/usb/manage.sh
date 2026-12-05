@@ -32,18 +32,38 @@ export_logs() {
     done
     [ ! -f "$SSH_STORE/BOOT_STATUS.txt" ] || atomic_copy "$SSH_STORE/BOOT_STATUS.txt" "$USB/logs/ssh-BOOT_STATUS.txt" || return 1
     [ ! -f "$REMOTE_STORE/remote.log" ] || atomic_copy "$REMOTE_STORE/remote.log" "$USB/logs/remote.log" || return 1
+    [ ! -f "$REMOTE_STORE/remote.log.1" ] || atomic_copy "$REMOTE_STORE/remote.log.1" "$USB/logs/remote.log.1" || return 1
+}
+interrupted_update_only() {
+    # An update that fails after copying files is recovered to DISABLED with
+    # some runtime files already equal to this package's. Accept exactly that:
+    # any other difference from the runtime manifest is still refused.
+    [ -e "$STORE/DISABLED" ] && regular "$STORE/runtime.manifest" || return 1
+    while read -r digest path; do
+        regular "$path" || return 1
+        current=$("$BB" sha256sum "$path") || return 1
+        [ "${current%% *}" != "$digest" ] || continue
+        case "$path" in
+            "$STORE/common.sh"|"$STORE/boot.sh"|"$STORE/parse-config.awk") expected=$USB/${path##*/};;
+            "$SSH_STORE"/*.sh) expected=$USB/files/ssh/${path##*/};;
+            "$REMOTE_STORE/remote") expected=$USB/files/remote;;
+            "$REMOTE_STORE/start.sh") expected=$USB/files/remote-start.sh;;
+            *) return 1;;
+        esac
+        regular "$expected" && "$BB" cmp -s "$path" "$expected" || return 1
+    done < "$STORE/runtime.manifest"
 }
 (cd "$USB" && "$BB" sha256sum -c SHA256SUMS) >/dev/null 2>&1 || finish PACKAGE_INTEGRITY_FAILED 1
 "$BB" awk -f "$USB/parse-config.awk" "$USB/config.txt" > "$LOCK/plan" || finish CONFIG_INVALID 1
 . "$LOCK/plan" || finish CONFIG_INVALID 1
 "$BB" rm "$LOCK/plan"
-case "$ACTION" in migrate) ACTION=install;; install|configure|update) ;; *) finish INVALID_INSTALL_ACTION 1;; esac
+case "$ACTION" in reinstall) ACTION=install;; migrate) finish LEGACY_INSTALLATION_REQUIRES_FRESH_SETUP 1;; install|configure|update) ;; *) finish INVALID_INSTALL_ACTION 1;; esac
 if [ -e "$STORE" ] || [ -L "$STORE" ]; then
     owned || finish TOOLKIT_STORE_CONFLICT 1
     [ -z "$("$BB" find "$STORE" -type l)" ] || finish TOOLKIT_SYMLINK_CONFLICT 1
     if [ "$ACTION" = update ]; then
         # Validate the current installation before stopping or replacing anything.
-        runtime_integrity >/dev/null 2>&1 || finish UPDATE_RUNTIME_INTEGRITY_FAILED_NO_CHANGES 1
+        runtime_integrity >/dev/null 2>&1 || interrupted_update_only || finish UPDATE_RUNTIME_INTEGRITY_FAILED_NO_CHANGES 1
         if "$BB" cmp -s "$STORE/package.manifest" "$USB/SHA256SUMS" && [ ! -e "$STORE/DISABLED" ]; then
             export_logs || finish LOG_EXPORT_FAILED 1
             finish ALREADY_INSTALLED_LOGS_EXPORTED 0
@@ -136,6 +156,8 @@ done
 atomic_copy "$config_source" "$STORE/config.txt" || finish CONFIG_SAVE_FAILED 1
 [ ! -e "$STORE/ssh-input" ] || directory "$STORE/ssh-input" || finish SSH_STAGE_CONFLICT 1
 "$BB" mkdir -p "$STORE/ssh-input" || finish SSH_STAGE_FAILED 1
+# A failed Wi-Fi step leaves its credentials staged; never reprovision from them.
+"$BB" rm -f "$STORE/ssh-input/wifi.ssid.hex" "$STORE/ssh-input/wifi.psk.hex" || finish WIFI_STAGE_CLEANUP_FAILED 1
 for path in "$USB"/files/ssh/*; do
     if [ "$update_existing" = true ]; then
         case "${path##*/}" in password.hash|wifi.ssid.hex|wifi.psk.hex) continue;; esac
@@ -149,10 +171,24 @@ if [ -n "${WIFI_SSID_HEX-}" ]; then
     printf '%s\n' "$WIFI_SSID_HEX" > "$STORE/ssh-input/wifi.ssid.hex" || finish WIFI_CREDENTIALS_FAILED 1
     printf '%s\n' "$WIFI_PSK_HEX" > "$STORE/ssh-input/wifi.psk.hex" || finish WIFI_CREDENTIALS_FAILED 1
 fi
-printf 'ALLOWED_PC=%s\nINTERFACE=wlan0\nAUTOSTART=1\n' "$ALLOWED_CIDR" > "$STORE/ssh-input/settings.conf" || finish SSH_SETTINGS_FAILED 1
+printf 'ALLOWED_PC=%s\nINTERFACE=auto\nAUTOSTART=1\n' "$ALLOWED_CIDR" > "$STORE/ssh-input/settings.conf" || finish SSH_SETTINGS_FAILED 1
 if regular "$STORE/ssh-input/wifi.ssid.hex"; then
     "$BB" mkdir -p "$STORE/network" || finish NETWORK_STORE_FAILED 1
-    JBL_SSH_USB="$STORE/ssh-input" JBL_SSH_STORE="$STORE/network" "$BB" timeout 130 /bin/sh "$STORE/ssh-input/wifi.sh" || finish WIFI_SETUP_INCOMPLETE 1
+    JBL_SSH_USB="$STORE/ssh-input" JBL_SSH_STORE="$STORE/network" "$BB" timeout 130 /bin/sh "$STORE/ssh-input/wifi.sh" || {
+        wifi_exit=$?
+        # wifi.sh writes its reason into the bar's staging directory, which the
+        # owner cannot read without SSH. Copy that one status token to the USB.
+        wifi_reason=UNKNOWN
+        if regular "$STORE/ssh-input/WIFI_STATUS.txt"; then
+            IFS= read -r wifi_reason < "$STORE/ssh-input/WIFI_STATUS.txt" || :
+            case "$wifi_reason" in
+                ''|*[!A-Z0-9_]*) wifi_reason=UNKNOWN;;
+                *) printf '%s\n' "$wifi_reason" > "$USB/WIFI_STATUS.txt" || :;;
+            esac
+        fi
+        printf 'WIFI_REASON=%s WIFI_EXIT=%s\n' "$wifi_reason" "$wifi_exit"
+        finish WIFI_SETUP_INCOMPLETE 1
+    }
     # Wi-Fi was handled independently; do not repeat provisioning in SSH setup.
     "$BB" rm "$STORE/ssh-input/wifi.ssid.hex" "$STORE/ssh-input/wifi.psk.hex" || finish WIFI_STAGE_CLEANUP_FAILED 1
 fi
@@ -162,16 +198,6 @@ if [ "$SSH" = true ]; then
         printf 'JBL_LOCAL_SSH_REV1\n' > "$SSH_STORE/OWNER.txt" || finish SSH_OWNER_WRITE_FAILED 1
     fi
     marker "$SSH_STORE/TOOLKIT" || finish SSH_OWNERSHIP_FAILED 1
-    if legacy_archive_owned && regular "$LEGACY_STORE/RETIRED"; then
-        component_owned "$LEGACY_STORE/JBLLocalSSH" JBL_LOCAL_SSH_REV1 || finish LEGACY_SSH_KEY_OWNER_CONFLICT 1
-        for name in host_ed25519 host_ed25519.pub; do
-            if [ -e "$SSH_STORE/$name" ] || [ -L "$SSH_STORE/$name" ]; then
-                regular "$SSH_STORE/$name" && "$BB" cmp -s "$LEGACY_STORE/JBLLocalSSH/$name" "$SSH_STORE/$name" || finish LEGACY_SSH_KEY_CHANGED_PRESERVED 1
-            else
-                atomic_copy "$LEGACY_STORE/JBLLocalSSH/$name" "$SSH_STORE/$name" || finish LEGACY_SSH_KEY_COPY_FAILED 1
-            fi
-        done
-    fi
     (cd "$STORE/ssh-input" && "$BB" sha256sum ./*.sh settings.conf password.hash > checksums.txt) || finish SSH_MANIFEST_FAILED 1
     ssh_mode=--managed
     [ "$keep_ssh" != true ] || ssh_mode=--managed-network-update

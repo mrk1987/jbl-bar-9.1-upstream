@@ -6,8 +6,12 @@ import {createBluetooth} from './components/bluetooth.js';
 import {createDetails} from './components/details.js';
 import {createCapabilities} from './components/capabilities.js';
 import {createBassOffset} from './components/bass-offset.js';
+import {createTimer} from './components/timer.js';
+import {createMessages} from './components/messages.js';
+import {createRestart} from './components/restart.js';
 import {createAdvanced} from './components/advanced.js';
 import {createSpeakers} from './components/speakers.js';
+import {createNav} from './components/nav.js';
 
 const $ = id => document.getElementById(id);
 const buttons = [...document.querySelectorAll('[data-action]')];
@@ -23,9 +27,14 @@ const bluetooth=createBluetooth($('bluetooth-panel'));
 const details=createDetails(document.querySelector('.more-details'));
 const capabilities=createCapabilities(document);
 const bassOffset=createBassOffset($('bass-offset-panel'));
+// Timers have their own buttons: they work in standby, unlike the bar controls.
+const timer=createTimer($('timer-panel'),{supports:action=>capabilities.command(action).action.includes('.'),request:action=>{if(!csrf||!online||queue.length>=8)return false;queue.push(action);if(active){render();feedback(pendingMessage(),'pending');}else void pump();return true;}});
 const advanced=createAdvanced($('advanced'),$('room-setup'));
 const speakers=createSpeakers($('speaker-view'));
-const components=[bluetooth,sound,playback,system,equalizer,details,advanced,bassOffset,speakers];
+const messages=createMessages($('messages-panel'),{request:action=>{if(!csrf||!online||queue.length>=8)return false;queue.push(action);if(active){render();feedback(pendingMessage(),'pending');}else void pump();return true;}});
+const restart=createRestart($('restart-panel'),{request:action=>{if(!csrf||!online||queue.length>=8)return false;queue.push(action);if(active){render();feedback(pendingMessage(),'pending');}else void pump();return true;}});
+const nav=createNav($('section-nav'));
+const components=[bluetooth,sound,playback,system,equalizer,details,advanced,bassOffset,speakers,timer,messages,restart];
 let syncTimer=null;
 // Readiness shared by the shell and every component. A control sent from
 // elsewhere (another page, Home Assistant, the wake automation) holds the bar:
@@ -107,6 +116,7 @@ function render() {
     $('summary').textContent = s.automation.status === 'APPLYING_STANDARD' || (s.mode === 'Smart' && s.automation.remembered_mode !== 'Smart') ? 'Returning to Standard after wake… controls return in a few seconds.' : 'Checking the sound mode after wake… controls return in a few seconds.';
   }
   capabilities.apply();
+  nav.render(context()); // last: it follows the sections shown or hidden above
 }
 function updateSync() {
   if (stream?.readyState === EventSource.OPEN && online) { $('last-seen').textContent = 'Live updates'; return; }
@@ -190,6 +200,7 @@ async function refresh() {
 function success(action, s) {
   s=capabilities.state(s);
   if (action === 'eq_apply' && s.eq?.status === 'waiting') return 'Front EQ saved. It is applied when Standard audio plays.';
+  if (action === 'eq_cancel') return 'Saved EQ cancelled.';
   if (action === 'eq_reset' || (action === 'eq_apply' && s.eq?.enabled === false)) return 'Original tuning restored.';
   if (action === 'eq_apply') return 'Front EQ applied.';
 	if (action === 'night_toggle') return 'Night mode ' + (s.sound?.night ? 'on.' : 'off.');
@@ -203,6 +214,13 @@ function success(action, s) {
   if (action === 'power') return s.power === 'On' ? 'Your soundbar is on.' : 'Soundbar is in standby.';
   if (action === 'bass_next') return 'Bass level ' + (s.sound.bass+1) + ' selected.';
   if (action === 'bass_offset_set') return 'Bass offset saved for startup.';
+  if (action === 'timer_start') return 'Timer started.';
+  if (action === 'timer_cancel') return 'Timer stopped.';
+  if (action === 'timer_extend') return 'Time added.';
+  if (action === 'display_message') return (s.extensions?.['bar91.display-message']?.messages || []).some(m => m.held) ? 'Message kept for when the bar is turned on.' : 'Message sent to the bar.';
+  if (action === 'display_cancel') return 'Message cleared.';
+  if (action === 'reboot') return 'The soundbar is restarting. This page reconnects by itself.';
+  if (action === 'display_clock') { const c = s.extensions?.['bar91.display-clock']; return !c?.enabled ? 'Clock off.' : c.when === 'always' ? 'Clock on, in standby and with the bar on.' : 'Clock on, in standby.'; }
   if (action === 'center_next') return 'Center level ' + s.sound.center + ' selected.';
   if (action === 'atmos_next') return 'Atmos height: ' + ['Low','Mid','High'][s.sound.atmos] + '.';
   if (action === 'rear_next') return 'Rear speakers: ' + ['Low','Mid','High','Muted'][s.sound.rear] + '.';
@@ -217,7 +235,15 @@ function success(action, s) {
 }
 function pendingMessage() {
   if (active === 'eq_apply') return 'Applying front EQ…';
+  if (active === 'timer_start') return 'Starting timer…';
+  if (active === 'timer_cancel') return 'Stopping timer…';
+  if (active === 'timer_extend') return 'Adding time…';
+  if (active === 'display_message') return 'Sending the message…';
+  if (active === 'display_cancel') return 'Clearing…';
+  if (active === 'reboot') return 'Restarting the soundbar…';
+  if (active === 'display_clock') return 'Setting the clock…';
   if (active === 'eq_reset') return 'Restoring original tuning…';
+  if (active === 'eq_cancel') return 'Cancelling the saved EQ…';
 	if (active === 'night_toggle') return 'Changing night mode… audio may briefly mute.';
 	if (active?.startsWith('media_')) return 'Sending playback control…';
   if (isVolume(active)) return 'Adjusting volume' + (queue.length ? ' · ' + queue.length + ' queued' : '') + '…';
@@ -280,7 +306,7 @@ async function pump() {
   if (active || !queue.length || !online) return;
   active = queue.shift();
   const gains = active === 'eq_apply' ? equalizer.gains() : null;
-  const parameters=active==='bass_offset_set'?bassOffset.parameters():null;
+  const parameters=active==='bass_offset_set'?bassOffset.parameters():active?.startsWith('timer_')?timer.parameters(active):active?.startsWith('display_')?messages.parameters(active):active==='reboot'?restart.parameters(active):null;
   const syncTarget=active==='av_sync_set'?advanced.target():null;
   epoch++;
   render();
@@ -299,8 +325,12 @@ async function pump() {
     adopt(data);
     if (!data.available) throw new Error(data.error || 'Soundbar unavailable.');
     playback.accepted(action,requestPeer,data);
+    if(action==='timer_start') timer.started(parameters);
+    if(action==='display_message') messages.sent(parameters);
     feedback(success(action, data), 'success');
   } catch (error) {
+    if(action.startsWith('timer_')) timer.failed(action);
+    if(action.startsWith('display_')) messages.failed();
     queue = [];
     clearSyncDraft();
     stopHold();
